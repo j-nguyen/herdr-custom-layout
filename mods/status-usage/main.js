@@ -2,8 +2,8 @@
 // adds agent plan usage (usage.js) to the status bar.
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { spaces, theme, run, window, keys } from "herdr";
-import { Usage } from "./usage.js";
+import { spaces, theme, run, window, keys, props } from "herdr";
+import { Usage, UsagePanel } from "./usage.js";
 
 // Status bar width (px) at which provider names fit beside their icons.
 const USAGE_FULL_AT = 1000;
@@ -11,6 +11,12 @@ const USAGE_FULL_AT = 1000;
 export default class WorkspaceStatus extends View {
   init(_props, cx) {
     this.width = 0;
+    // Opened as a popup by the status bar's usage: the breakdown panel.
+    if (props()?.usagePanel) {
+      this.panel = new UsagePanel();
+      this.panel.start(cx);
+      return;
+    }
     this.usage = new Usage();
     this.usage.start(cx);
   }
@@ -28,6 +34,7 @@ export default class WorkspaceStatus extends View {
 
   render() {
     const t = theme();
+    if (this.panel) return this.panel.render(t);
     const space = spaces().find(s => s.active);
     const label = (icon, text) => h_flex().gap(6).items_center().child(svg(`mods/workspace-chrome/${icon}.svg`).size(13)).child(text);
     const mode = this.width >= USAGE_FULL_AT ? "full" : "compact";
