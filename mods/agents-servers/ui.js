@@ -1,21 +1,23 @@
-import { div, svg } from "gpui-kit";
+import { div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
 
 // Shared by the tree's rows: the lines in front of a row and the 20px icon tiles.
 
 // A row's place in the tree, one mark per level: "├" and "└" are a child (more follow, or the last),
 // "│" a level whose branch goes on below and " " one that is over. The lines meet the row's middle.
-// `h`: the row's height; the elbows meet its middle.
+// `h`: the row's height; the elbows meet its middle. Each level costs GUIDE_W + GUIDE_GAP px.
+const GUIDE_W = 8;
+const GUIDE_GAP = 3;
 export function guides(marks, t, h = 28) {
   const mid = h / 2;
   return marks.map((m) => {
-    if (m === "└") return div().self_start().w(9).h(mid).mr(4).flex_none().border_l(1.5).border_b(1.5).border_color(t.input).rounded_bl(6);
+    if (m === "└") return div().self_start().w(GUIDE_W).h(mid).mr(GUIDE_GAP).flex_none().border_l(1).border_b(1).border_color(t.input).rounded_bl(5);
     if (m === "├") {
-      return div().relative().w(9).h_full().mr(4).flex_none().border_l(1.5).border_color(t.input)
-        .child(div().absolute().left(0).top(mid - 1.5).w(9).h(1.5).bg(t.input));
+      return div().relative().w(GUIDE_W).h_full().mr(GUIDE_GAP).flex_none().border_l(1).border_color(t.input)
+        .child(div().absolute().left(0).top(mid - 0.5).w(GUIDE_W).h(1).bg(t.input));
     }
-    if (m === "│") return div().w(9).h_full().mr(4).flex_none().border_l(1.5).border_color(t.input);
-    return div().w(9).mr(4).flex_none();
+    if (m === "│") return div().w(GUIDE_W).h_full().mr(GUIDE_GAP).flex_none().border_l(1).border_color(t.input);
+    return div().w(GUIDE_W).mr(GUIDE_GAP).flex_none();
   });
 }
 
@@ -45,3 +47,19 @@ export function tile(t, name, color) {
 }
 
 export const KIND_ICON = { web: "globe", dev: "zap", api: "braces", db: "database", docker: "box", process: "terminal" };
+
+// Keep the program's recognizable logo in a consistent, legible badge.
+export function agentIcon(p, size, color) {
+  const path = p?.icon ?? "icons/agent.svg";
+  return !p?.icon || p.tint ? svg(path).size(size).flex_none().text_color(color)
+    : image(path).w(size).h(size).flex_none();
+}
+
+// The agent's logo in a tile, with a dot in the corner for its state.
+export function agentTile(p, t, status, size = 20) {
+  const color = status === "blocked" ? t.blocked : status === "working" ? t.working : status === "done" ? t.done : t.idle ?? t.dim;
+  return div().relative().size(size).flex_none()
+    .child(h_flex().size(size).rounded(5).bg(t.raised).items_center().justify_center().child(agentIcon(p, size - 6, t.foreground)))
+    // No ring around the dot: a ring in one color looks wrong on a hovered or selected row.
+    .child(div().absolute().right(-2).bottom(-2).size(9).rounded(5).bg(color));
+}

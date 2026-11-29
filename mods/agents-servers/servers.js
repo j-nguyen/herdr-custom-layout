@@ -22,7 +22,7 @@ function shortPath(p) {
 }
 
 // What the process is, in a few words: "python3 http.server", "node vite", "uvicorn".
-function processLabel(p) {
+export function processLabel(p) {
   const args = p.argv.slice(1).filter((a) => !a.startsWith("-") && !/^\d+$/.test(a));
   const script = args[0] ? args[0].split("/").pop() : "";
   return script && script !== p.comm ? `${p.comm} ${script}` : p.comm;
@@ -192,24 +192,13 @@ export class Servers {
   }
 
   showPort(p, cx) {
-    if (p.log_files.length) {
-      return this.followLogs(`file:${JSON.stringify(p.log_files)}`, ["tail", "-n", LOG_TAIL_LINES, "-F", "--", ...p.log_files], cx);
-    }
-    this.logsError = null;
-    try {
-      if (!p.terminal_output || !terminals().some((t) => t.address === p.terminal && t.state === "live")) {
-        throw new Error("No log file or live terminal output was found for this server");
-      }
-      run("terminal.peek", { terminal: p.terminal });
-    } catch (e) {
-      this.logsError = `Couldn't open logs: ${e?.message ?? e}`;
-    }
-    cx.notify();
+    this.snapshot();
+    this.go(this.portTarget(p), cx);
   }
 
   showService(s, cx) {
-    const command = ["docker", "logs", "--follow", "--tail", LOG_TAIL_LINES, s.container_id];
-    this.followLogs(`container:${s.container_id}`, command, cx);
+    this.snapshot();
+    this.go(this.serviceTarget(s), cx);
   }
 
   // Every service of the project together: the terminal running `docker compose up`,
@@ -232,22 +221,7 @@ export class Servers {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        let term = terminals().find((t) => t.labels?.[LOG_LABEL] === key && t.state === "live");
-        if (!term) {
-          const args = ["run", "--bg", "--no-parent", "--json", "--label", `${LOG_LABEL}=${key}`];
-          if (cwd) args.push("--cwd", cwd);
-          const r = await hc([...args, "--", ...command]);
-          if (r.code !== 0) throw new Error(hcError(r));
-          const address = JSON.parse(r.stdout).address;
-          const deadline = Date.now() + PEEK_WAIT_MS;
-          term = terminals().find((t) => t.address === address);
-          while (!term && Date.now() < deadline) {
-            await cx.sleep(100);
-            term = terminals().find((t) => t.address === address);
-          }
-          if (!term) throw new Error(`Terminal ${address} didn't show up`);
-        }
-        run("terminal.peek", { terminal: term.address });
+        await openLogs(key, command, cwd, cx);
       } catch (e) {
         this.logsError = `Couldn't open logs: ${e?.message ?? e}`;
         cx.notify();
@@ -257,12 +231,53 @@ export class Servers {
     });
   }
 
+  // Where a click on a server takes you (also what Jump does with it): the pane its terminal is in,
+  // else its logs. { run: { name, args } } | { logs: { key, command, cwd } } | { error }.
+  portTarget(p) {
+    if (this.places.has(p.terminal)) return { run: { name: "pane.focus", args: { terminal: p.terminal } } };
+    return this.portLogs(p);
+  }
+
+  portLogs(p) {
+    if (p.log_files.length) {
+      return { logs: { key: `file:${JSON.stringify(p.log_files)}`, command: ["tail", "-n", LOG_TAIL_LINES, "-F", "--", ...p.log_files], cwd: null } };
+    }
+    if (p.terminal_output && this.terms.get(p.terminal)?.state === "live") return { run: { name: "terminal.peek", args: { terminal: p.terminal } } };
+    return { error: "No log file or live terminal output was found for this server" };
+  }
+
+  // A Compose service: the pane running `docker compose up` for it, else its container's logs.
+  serviceTarget(s) {
+    if (s.project_terminal && this.places.has(s.project_terminal)) return { run: { name: "pane.focus", args: { terminal: s.project_terminal } } };
+    return this.serviceLogs(s);
+  }
+
+  serviceLogs(s) {
+    return { logs: { key: `container:${s.container_id}`, command: ["docker", "logs", "--follow", "--tail", LOG_TAIL_LINES, s.container_id], cwd: null } };
+  }
+
+  go(target, cx) {
+    this.logsError = null;
+    if (target.run) run(target.run.name, target.run.args);
+    else if (target.logs) return this.followLogs(target.logs.key, target.logs.command, cx, target.logs.cwd);
+    else this.logsError = `Couldn't open logs: ${target.error}`;
+    cx.notify();
+  }
+
   hover(id) {
     return (on, cx) => {
       if (on) this.hovered = id;
       else if (this.hovered === id) this.hovered = null;
       cx.notify();
     };
+  }
+
+  textButton(id, label, tip, t, onClick) {
+    return div().id(id).flex_none().px(5).h(20).rounded(5).flex().items_center()
+      .text_size(11).text_color(t.muted).hover((s) => s.bg(t.raised).text_color(t.foreground))
+      .tooltip(tip)
+      .on_click((_e, cx) => { cx.stop_propagation(); onClick(cx); })
+      .child(label);
   }
 
   browserButton(id, port, t) {
@@ -287,12 +302,14 @@ export class Servers {
     const available = files.length > 0 || hasTerminal;
     const source = files.length ? files.map((path) => path.split("/").pop()).join(", ") : place.tab;
     return treeRow(t, marks, 28, this.line(id, marks, t)
-      .tooltip([p.argv.join(" "), p.cwd, ...files, available ? `${source} · ${hostLabel(p.hosts)}\nClick to open logs` : `Logs unavailable · ${hostLabel(p.hosts)}`].filter(Boolean).join("\n"))
+      .tooltip([p.argv.join(" "), p.cwd, ...files, `${source} · ${hostLabel(p.hosts)}`,
+        this.places.has(p.terminal) ? "Click to go to its terminal" : available ? "Click to open logs" : "Logs unavailable"].filter(Boolean).join("\n"))
       .on_click((_e, cx) => this.showPort(p, cx))
       .child(h_flex().flex_1().min_w(0).gap(8).items_center()
         .child(tile(t, KIND_ICON[serverKind(p)]))
         .child(div().flex_none().font_semibold().text_color(t.foreground).child(`:${p.port}`))
         .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(processLabel(p))))
+      .when(this.hovered === id && files.length > 0 && this.places.has(p.terminal), (el) => el.child(this.textButton(`${id}-logs`, "logs", `Follow ${files.join(", ")}`, t, (cx) => this.go(this.portLogs(p), cx))))
       .when(this.hovered === id, (el) => el.child(this.browserButton(`${id}-open`, p.port, t))));
   }
 
@@ -302,7 +319,7 @@ export class Servers {
     const health = s.health ? ` · ${s.health}` : "";
     const ports = s.ports.map((p) => `:${p.host}`).join(" ");
     return treeRow(t, marks, 28, this.line(id, marks, t)
-      .tooltip(`${s.container}: ${s.status}\nClick to open logs`)
+      .tooltip(`${s.container}: ${s.status}\n${s.project_terminal && this.places.has(s.project_terminal) ? "Click to go to its terminal" : "Click to open logs"}`)
       .on_click((_e, cx) => this.showService(s, cx))
       .child(h_flex().flex_1().min_w(0).gap(8).items_center()
         .child(tile(t, KIND_ICON[serverKind(s)]))
@@ -310,6 +327,7 @@ export class Servers {
         .when(Boolean(ports), (el) => el.child(div().flex_none().text_color(t.muted).child(ports)))
         .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(`${s.state}${health}`)))
       .child(div().size(7).mx(3).rounded(4).flex_none().bg(dot))
+      .when(this.hovered === id && Boolean(s.project_terminal) && this.places.has(s.project_terminal), (el) => el.child(this.textButton(`${id}-logs`, "logs", `Follow ${s.container}'s logs`, t, (cx) => this.go(this.serviceLogs(s), cx))))
       .when(this.hovered === id && s.ports.length > 0, (el) => el.child(this.browserButton(`${id}-open`, s.ports[0].host, t))));
   }
 
@@ -403,10 +421,11 @@ export class Servers {
 
   // The rows of some servers (ports first, then Compose projects with their services; `loose`
   // are containers that belong to no project), under a parent whose own marks are `prefix`.
-  rowsOf({ ports = [], projects = [], loose = [] }, t, prefix) {
-    const n = ports.length + projects.length + loose.length;
+  // `skip`: how many siblings (the worktree's agents) come before them under that parent.
+  rowsOf({ ports = [], projects = [], loose = [] }, t, prefix, skip = 0) {
+    const n = skip + ports.length + projects.length + loose.length;
     const out = [];
-    let i = 0;
+    let i = skip;
     for (const m of ports) out.push(this.portRow(m.p, m.place, t, branch(prefix, i++, n)));
     for (const g of projects) {
       out.push(this.projectRow(g, t, branch(prefix, i, n)));
@@ -419,6 +438,32 @@ export class Servers {
     for (const s of loose) out.push(this.serviceRow(s, t, branch(prefix, i++, n)));
     return out;
   }
+}
+
+// How many rows a `placed()` entry starts at its own level (a Compose project is one, its services nest).
+export function serverItems(x) {
+  return (x.ports?.length ?? 0) + (x.projects?.length ?? 0) + (x.loose?.length ?? 0);
+}
+
+// Follow logs in a terminal of their own, labeled with `key` so a second click reuses the live one,
+// and peek at it. Also used by the Jump popup, which has no Servers of its own.
+export async function openLogs(key, command, cwd, cx) {
+  let term = terminals().find((t) => t.labels?.[LOG_LABEL] === key && t.state === "live");
+  if (!term) {
+    const args = ["run", "--bg", "--no-parent", "--json", "--label", `${LOG_LABEL}=${key}`];
+    if (cwd) args.push("--cwd", cwd);
+    const r = await hc([...args, "--", ...command]);
+    if (r.code !== 0) throw new Error(hcError(r));
+    const address = JSON.parse(r.stdout).address;
+    const deadline = Date.now() + PEEK_WAIT_MS;
+    term = terminals().find((t) => t.address === address);
+    while (!term && Date.now() < deadline) {
+      await cx.sleep(100);
+      term = terminals().find((t) => t.address === address);
+    }
+    if (!term) throw new Error(`Terminal ${address} didn't show up`);
+  }
+  run("terminal.peek", { terminal: term.address });
 }
 
 // How many servers a `placed()` entry holds.
