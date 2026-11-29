@@ -5,6 +5,9 @@
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { props, closeOverlay, run, theme, panes, spaces, exec, window, checking } from "herdr";
+import { linuxLauncher, linuxScript, shq } from "./linux.mjs";
+
+export { shq };
 
 const DOT = { error: "blocked", warning: "working", success: "done", info: "accent" };
 
@@ -32,11 +35,6 @@ function runSteps(steps) {
   }
 }
 
-// A value as one shell word: single-quoted, so `'` and `;` stay data.
-export function shq(s) {
-  return `'${String(s).replace(/'/g, `'\\''`)}'`;
-}
-
 // The shell script terminal-notifier runs on a click (D4): the steps through herdr-app, then front the window.
 // A step that fails doesn't stop the next one, so the window still comes to the front.
 export function clickScript(herdr, steps) {
@@ -52,8 +50,9 @@ const FIND = [
   'printf "%s\\n%s\\n" "$n" "$h"',
 ].join("\n");
 
-export async function findBins() {
-  const r = await exec("sh", ["-c", FIND], { timeout: 5000 });
+export async function findBins(platform = window()?.platform) {
+  const script = platform === "linux" ? "command -v notify-send; command -v herdr-app" : FIND;
+  const r = await exec("sh", ["-c", script], { timeout: 5000 });
   if (r.code !== 0) return null;
   const [notifier, herdr] = r.stdout.split("\n");
   return notifier && herdr ? { notifier, herdr } : null;
@@ -62,18 +61,25 @@ export async function findBins() {
 // Desktop when Herdr isn't what the person is looking at (D2).
 function away() {
   const w = window();
-  return w?.platform === "macos" && !(w.active && w.visible);
+  return (w?.platform === "macos" || w?.platform === "linux") && !(w.active && w.visible);
 }
 
-// Posts the notification to macOS. False when it couldn't, so the in-app toast shows instead (D5).
+// False when the desktop launcher is unavailable, so the in-app toast can show.
 async function sendDesktop(p) {
-  const bins = await findBins();
+  const platform = window()?.platform;
+  const bins = await findBins(platform);
   if (!bins) return false;
+  const steps = goSteps(p.action);
+  if (platform === "linux") {
+    const script = linuxLauncher(linuxScript(bins, p, steps));
+    const result = await exec("sh", ["-c", script], { timeout: 10000 });
+    return result.code === 0;
+  }
   const message = p.body || p.title || "Herdr";
   const terminal = p.action?.args?.terminal;
   const argv = ["-title", p.title || "Herdr", "-message", message];
   if (terminal) argv.push("-group", `herdr.${terminal}`);
-  argv.push("-execute", clickScript(bins.herdr, goSteps(p.action)));
+  argv.push("-execute", clickScript(bins.herdr, steps));
   const r = await exec(bins.notifier, argv, { timeout: 10000 });
   return r.code === 0;
 }

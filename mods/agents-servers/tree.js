@@ -30,7 +30,7 @@ export function buildTree(ordered, agents, placed) {
   const tree = nodes.map(({ rows, ...node }) => {
     if (!node.g) return { ...node, worktrees: null, agents: take(node.w.id), servers: serversOf(node.w.id) };
     const worktrees = rows.map((r) => ({
-      w: r.w, i: r.i, g: r.g, main: !r.g.linked, agents: take(r.w.id), servers: serversOf(r.w.id),
+      w: r.w, i: r.i, g: r.g, pr: r.pr, main: !r.g.linked, agents: take(r.w.id), servers: serversOf(r.w.id),
     }));
     return { ...node, worktrees, agents: [], servers: noServers() };
   });
@@ -43,6 +43,14 @@ export function buildTree(ordered, agents, placed) {
 export const showsServers = (filter) => filter === "all" || filter === "servers";
 export function filterTree(tree, filter) {
   if (filter === "all") return tree;
+  if (filter === "prs") {
+    const rows = tree.flatMap(node => {
+      const worktrees = node.worktrees?.filter(row => row.pr?.number);
+      return worktrees?.length ? [{ ...node, worktrees }] : [];
+    });
+    rows.stray = [];
+    return rows;
+  }
   const keep = (x) => {
     const agents = filter === "servers" ? [] : filter === "needs" ? x.agents.filter((a) => a.blocked) : x.agents;
     const servers = filter === "servers" ? x.servers : noServers();

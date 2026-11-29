@@ -6,6 +6,7 @@
     "version": "0.1.15"
   },
   "palette": [
-    { "title": "Jump to a space, agent or server", "command": "agents-servers.jump", "words": "jump anywhere go to worktree port" }
+    { "title": "Jump to a space, agent or server", "command": "agents-servers.jump", "words": "jump anywhere go to worktree port" },
+    { "title": "Show Pull Requests", "command": "agents-servers.pr", "words": "github review checks" }
   ]
 }

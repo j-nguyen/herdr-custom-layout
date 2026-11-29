@@ -95,3 +95,19 @@ Show how the current worktree's pull request is doing (CI checks, approvals and 
 - [ ] C6. Clicking a notice selects the right space (even with no pane in that worktree) and opens the Pull request tab. A failing check, a review, a new comment (including a reply in an existing thread, and not your own) and a merge post one notice per poll per pull request, and none post on start. (D7, step 5)
 - [ ] C7. On Linux, with Herdr unfocused, a notice appears on the desktop, and clicking it opens the right space and tab. Dismissing it, or letting it time out, changes nothing. (D9, step 6)
 - [ ] C8. The check passes and both docs match. (steps 1–6)
+
+## Deviation log
+
+- Visual reference supplied by the user: `/tmp/codex-clipboard-AYWkh1.png`, showing the populated panel,
+  no-PR state, sidebar badges/notices and grouped send menu.
+- D3/D7: background refreshes also read comments, latest reviews and compact thread reply metadata.
+  Badge-only fields cannot detect the required comment/review notices. Keep the five-minute worktree interval
+  and one refresh start per 30 seconds; document the extra API calls. Use D7's event list (no check-pass notice).
+- User update: replace Changes with Pull Requests rather than adding a third panel tab. Keep Files.
+  Clone the shipped tabs mod to replace its hardcoded Changes control, preserving all other tab behavior.
+- Implemented all six steps plus `tabs-pr`. Node tests (seven files), four Python tests, Linux launcher tests
+  and all four changed/new mod checks passed. Native checks covered the real no-PR state, populated fixture,
+  agent picker, replacement header and intact `pr-a.b%2Fc` command delivery. Herdr restarted with no errors.
+- Live GitHub mutations, actual agent message delivery and desktop-server click/dismiss behavior were not exercised;
+  mocks cover those actions. Thread notices use reply counts and the latest author, so mixed-author replies between
+  polls cannot all be attributed individually. Temporary preview mod was removed after validation.

@@ -1,0 +1,213 @@
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { after, test } from "node:test";
+
+const symbol = "pull-request.test.host";
+const hooks = registerHooks({
+  resolve(specifier, context, next) {
+    const modules = {
+      herdr: "agents checking exec focused hc knownAgents layout notify openOverlay panes run setShared shared spaces terminals theme window",
+      "gpui-kit": "View div image svg",
+      "gpui-base": "h_flex v_flex",
+    };
+    if (!modules[specifier]) return next(specifier, context);
+    const source = modules[specifier].split(" ").map(name => name === "View" ? "export class View {}" :
+      `export const ${name} = (...args) => globalThis[Symbol.for(${JSON.stringify(symbol)})].${name}(...args);`).join("\n");
+    return { url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true };
+  },
+});
+const { default: PullRequest, location } = await import("./main.js");
+hooks.deregister();
+after(() => { delete globalThis[Symbol.for(symbol)]; delete globalThis.localStorage; });
+
+const ok = (stdout) => ({ code: 0, stdout, stderr: "" });
+
+function fixture({ on = "machine.box" } = {}) {
+  const address = id => on ? `${on}/${id}` : id;
+  const space = { id: address("space"), machine: on, active: true, folder: "/checkout" };
+  const program = { key: "claude", name: "Claude Code" };
+  const agent = { address: address("t1"), pane: "pane-agent", space: space.id, program, status: "working", seq: 1 };
+  const shell = { pane: "pane-shell", terminal: address("t2"), cwd: "/checkout", branch: "pr-branch" };
+  const worker = { pane: agent.pane, terminal: agent.address, cwd: "/checkout/src", branch: "pr-branch" };
+  const outputs = { calls: [], commands: [], actions: [], overlays: [], shared: [], notices: [], tasks: [], clipboard: [] };
+  const saved = new Map();
+  const state = { agent, shell, worker, space, outputs, active: "pull-request", visible: true, platform: "linux", terminalList: [],
+    git: async () => ok("/checkout\n"), gh: async () => ok(""), send: async () => ok('{"sent":true}') };
+  globalThis.localStorage = { getItem: key => saved.get(key) ?? null, setItem(key, value) { saved.set(key, value); } };
+  globalThis[Symbol.for(symbol)] = {
+    agents: () => state.agent ? [state.agent] : [], checking: () => false,
+    exec: (cmd, argv, opts) => {
+      outputs.calls.push([cmd, argv, opts]);
+      if (cmd === "git") return state.git(argv);
+      if (cmd === "gh") return state.gh(argv);
+      return Promise.resolve(ok(""));
+    },
+    focused: () => ({ space: state.space.id, pane: shell.pane, cwd: shell.cwd, terminal: shell.terminal }),
+    hc: (argv) => { outputs.commands.push(argv); return state.send(); },
+    layout: () => ({ id: "panel", children: [{ id: "panel-body", active: state.active }] }),
+    notify: (n) => outputs.notices.push(n), panes: () => [shell, worker], openOverlay: spec => outputs.overlays.push(spec),
+    run: (...args) => outputs.actions.push(args), setShared: (...args) => outputs.shared.push(args),
+    spaces: () => [space], terminals: () => state.terminalList, window: () => ({ visible: state.visible, platform: state.platform }),
+  };
+  const cx = { notify() {}, timer: { every() {} }, spawn(task) { outputs.tasks.push(task(cx)); }, write_to_clipboard(text) { outputs.clipboard.push(text); },
+    async sleep() { assert.fail("Unexpected wait for a terminal in the mocked host"); } };
+  const flush = async () => { while (outputs.tasks.length) await outputs.tasks.shift(); };
+  const view = new PullRequest();
+  view.init(null, cx);
+  const data = { kind: "empty", folder: "/checkout", on: space.machine, branch: "pr-branch" };
+  view.current = { loc: location(), data, failed: new Set(), logs: new Map() };
+  return { ...state, state, cx, flush, view, data, saved, pick: { agent, program } };
+}
+
+function pullRequest(f) {
+  const check = { key: "unit", name: "Unit tests", status: "failed", runId: "781", jobId: "92" };
+  const data = { ...f.data, kind: "pr", pr: { number: 14, url: "https://github.com/owner/repo/pull/14" }, repo: "owner/repo", checks: [check] };
+  f.view.current.data = data;
+  return { data, check };
+}
+
+test("busy worktree agent receives exactly one queued prompt when idle", async () => {
+  const f = fixture();
+  f.view.send(f.data, { create: true }, f.pick, f.cx);
+  await f.flush();
+  assert.match(f.view.actionNote, /Queued for Claude Code/);
+  assert.deepEqual(f.outputs.commands, []);
+  f.agent.status = "idle";
+  f.agent.seq++;
+  f.view.drain(f.cx);
+  await f.flush();
+  f.view.drain(f.cx);
+  await f.flush();
+  assert.deepEqual(f.outputs.calls, [["git", ["rev-parse", "--show-toplevel"], { cwd: "/checkout/src", on: "machine.box" }]]);
+  assert.equal(f.outputs.commands.length, 1);
+  assert.deepEqual(f.outputs.commands[0].slice(0, -1), ["send", "--json", "--if", "idle", "--", "machine.box/t1"]);
+  assert.match(f.outputs.commands[0].at(-1), /pr-branch/);
+  assert.equal(f.view.pending.size, 0);
+});
+
+test("a queued prompt is cancelled when its agent moves during root verification or exits", async () => {
+  for (const leave of [f => { f.worker.cwd = "/other"; }, f => { f.state.agent = null; }]) {
+    const f = fixture();
+    f.view.send(f.data, { create: true }, f.pick, f.cx);
+    await f.flush();
+    f.agent.status = "idle";
+    let resolve;
+    f.state.git = () => new Promise(done => { resolve = done; });
+    f.view.drain(f.cx);
+    assert.equal(typeof resolve, "function");
+    leave(f);
+    resolve(ok("/checkout\n"));
+    await f.flush();
+    assert.deepEqual(f.outputs.commands, []);
+    assert.match(f.view.actionNote, /left this worktree/);
+    assert.equal(f.view.pending.size, 0);
+  }
+});
+
+test("a late response from another pane does not publish focused PR data", async () => {
+  const f = fixture();
+  let finish;
+  f.view.read = () => new Promise(resolve => { finish = resolve; });
+  f.view.sync(f.cx);
+  f.shell.cwd = "/another-worktree";
+  finish({ ...f.data, kind: "pr", pr: { number: 14 }, repo: "owner/repo", checks: [], comments: [], login: "viewer" });
+  await f.flush();
+  assert.deepEqual(f.outputs.shared, []);
+  assert.equal(f.view.seen.size, 0);
+});
+
+for (const status of ["idle", "working"]) {
+  test(`a failing check delivers only the last 40 log lines when the target worktree agent starts ${status}`, async () => {
+    const f = fixture(), { data, check } = pullRequest(f);
+    const lines = Array.from({ length: 45 }, (_, i) => `step-${String(i + 1).padStart(2, "0")} failed`);
+    f.state.gh = async () => ok(lines.map(line => `test\tstep\t2026-11-29T00:00:00Z ${line}`).join("\n"));
+    await f.view.logs(f.view.current, data, f.cx);
+    f.agent.status = status;
+
+    f.view.send(data, { checks: [check] }, f.pick, f.cx);
+    await f.flush();
+    if (status === "working") {
+      assert.match(f.view.actionNote, /Queued for Claude Code/);
+      assert.deepEqual(f.outputs.commands, []);
+      f.agent.status = "idle";
+      f.agent.seq++;
+      f.view.drain(f.cx);
+      await f.flush();
+    }
+    f.view.drain(f.cx);
+    await f.flush();
+    assert.deepEqual(f.outputs.calls, [
+      ["gh", ["run", "view", "781", "--repo", "owner/repo", "--log-failed", "--job", "92"], { cwd: "/checkout", on: "machine.box", timeout: 20000 }],
+      ["git", ["rev-parse", "--show-toplevel"], { cwd: "/checkout/src", on: "machine.box" }],
+    ]);
+    assert.equal(f.outputs.commands.length, 1);
+    const argv = f.outputs.commands[0];
+    assert.deepEqual(argv.slice(0, -1), ["send", "--json", "--if", "idle", "--", "machine.box/t1"]);
+    assert.match(argv.at(-1), /Unit tests/);
+    assert.deepEqual(argv.at(-1).split("\n").filter(line => line.startsWith("> step-")).map(line => line.slice(2)), lines.slice(-40));
+    assert.equal(f.view.actionNote, "Sent to Claude Code");
+    assert.equal(f.view.pending.size, 0);
+  });
+}
+
+test("reruns failed jobs once per GitHub workflow in the current remote checkout and refreshes", async () => {
+  const f = fixture(), { data, check } = pullRequest(f);
+  const refresh = [];
+  f.view.sync = (...args) => refresh.push(args);
+  f.view.rerun(data, [check, { ...check, jobId: "93" }, { ...check, runId: "782" }, { name: "external", status: "failed" }], f.cx);
+  await f.flush();
+  assert.deepEqual(f.outputs.calls, [
+    ["gh", ["run", "rerun", "781", "--repo", "owner/repo", "--failed"], { cwd: "/checkout", on: "machine.box" }],
+    ["gh", ["run", "rerun", "782", "--repo", "owner/repo", "--failed"], { cwd: "/checkout", on: "machine.box" }],
+  ]);
+  assert.deepEqual(refresh, [[f.cx, true]]);
+  assert.equal(f.view.actionNote, "Requested reruns of 2 workflows");
+});
+
+test("Log peeks at the started remote terminal and external CI opens in the local browser", async () => {
+  const f = fixture(), { data, check } = pullRequest(f);
+  const address = "machine.box/t3";
+  f.state.send = async () => ok(JSON.stringify({ address }));
+  const waits = [];
+  f.cx.sleep = async ms => { waits.push(ms); f.state.terminalList.push({ address }); };
+  f.view.openLog(data, check, f.cx);
+  await f.flush();
+  assert.deepEqual(f.outputs.commands, [["run", "--bg", "--no-parent", "--json", "--cwd", "/checkout", "--on", "machine.box", "--",
+    "gh", "run", "view", "781", "--repo", "owner/repo", "--log-failed", "--job", "92"]]);
+  assert.deepEqual(waits, [100]);
+  assert.deepEqual(f.outputs.actions, [["terminal.peek", { terminal: address }]]);
+
+  const url = "https://ci.example/jobs/12?build=fail&details=true";
+  f.view.openLog(data, { url }, f.cx);
+  await f.flush();
+  assert.deepEqual(f.outputs.calls, [["xdg-open", [url], { timeout: 10000 }]]);
+});
+
+test("opens the local review file at its line and opens the reply URL as a browser argument", async () => {
+  const f = fixture({ on: null }), { data } = pullRequest(f);
+  const comment = { path: "src/test's file.js", line: 19, url: "https://github.com/owner/repo/pull/14#discussion_r92" };
+  f.view.openFile(data, comment);
+  f.view.openFile(data, { ...comment, path: "../outside.js" });
+  f.view.openUrl(comment.url, f.cx);
+  await f.flush();
+  assert.deepEqual(f.outputs.overlays, [{ mod: "open-with", kind: "popup", width: 240,
+    props: { path: "/checkout/src/test's file.js", root: "/checkout", dir: false, line: 19 } }]);
+  assert.deepEqual(f.outputs.calls, [["xdg-open", [comment.url], { timeout: 10000 }]]);
+});
+
+test("starts a chosen installed harness in the current worktree with the review prompt", async () => {
+  const f = fixture(), { data } = pullRequest(f);
+  const program = { key: "codex", name: "Codex", run: ["codex", "--no-daemon"], installed: true };
+  const comment = { path: "src/test.js", line: 19, url: "https://github.com/owner/repo/pull/14#discussion_r92", body: "Keep the input when Esc closes the picker." };
+  f.view.send(data, { comments: [comment] }, { program }, f.cx);
+  await f.flush();
+  assert.equal(f.outputs.actions.length, 1);
+  const [command, { task, ...options }] = f.outputs.actions[0];
+  assert.equal(command, "tab.new");
+  assert.deepEqual(options, { space: "machine.box/space", folder: "/checkout", argv: program.run, focus: false });
+  assert.match(task, /src\/test\.js:19/);
+  assert.ok(task.includes(comment.url));
+  assert.ok(task.includes(comment.body));
+  assert.deepEqual(JSON.parse(f.saved.get("pr.agent")), [["machine.box/space", "codex"]]);
+  assert.deepEqual(f.outputs.commands, []);
+});

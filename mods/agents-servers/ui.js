@@ -1,5 +1,6 @@
 import { div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
+import { badgeTone } from "./pr.mjs";
 
 // Shared by the tree's rows: the lines in front of a row and the 20px icon tiles.
 
@@ -62,4 +63,16 @@ export function agentTile(p, t, status, size = 20) {
     .child(h_flex().size(size).rounded(5).bg(t.raised).items_center().justify_center().child(agentIcon(p, size - 6, t.foreground)))
     // No ring around the dot: a ring in one color looks wrong on a hovered or selected row.
     .child(div().absolute().right(-2).bottom(-2).size(9).rounded(5).bg(color));
+}
+
+export function pullRequestPill(t, id, pr, open) {
+  const color = t[badgeTone(pr)];
+  return h_flex().id(`pr-pill-${id}`).h(18).px(6).gap(4).flex_none().items_center().rounded(5)
+    .bg(color + "26").text_color(color).text_size(10.5).font_semibold().cursor_pointer()
+    .when(Boolean(pr.stale), el => el.opacity(0.55))
+    .tooltip(`Open pull request #${pr.number}`).hover(s => s.bg(color + "42"))
+    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+    .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+    .on_click((_e, cx) => { cx.stop_propagation(); open(cx); })
+    .child(div().size(5).rounded(3).bg(color)).child(`#${pr.number}`);
 }

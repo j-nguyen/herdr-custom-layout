@@ -63,7 +63,7 @@
           "id": "tabs",
           "type": "block",
           "content": {
-            "mod": "tabs"
+            "mod": "tabs-pr"
           },
           "size": {
             "px": 42
@@ -119,10 +119,10 @@
                       }
                     },
                     {
-                      "id": "changes",
+                      "id": "pull-request",
                       "type": "block",
                       "content": {
-                        "mod": "changes-open"
+                        "mod": "pull-request"
                       }
                     }
                   ],

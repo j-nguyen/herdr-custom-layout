@@ -3,13 +3,14 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, nextCommand, checking } from "herdr";
+import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, nextCommand, checking, exec, notify } from "herdr";
 import { Servers, serverCount, serverItems, serverKind, processLabel } from "./servers.js";
 import { AutoTitle, AUTOTITLE_KEY, autotitleOn } from "./autotitle.js";
 import { SpaceGit, badge, gitTail } from "./spaces.js";
 import { buildTree, filterTree, agentOrder, summary, showsServers } from "./tree.js";
 import { Jump } from "./jump.js";
-import { slot, treeRow, branch, carry, tile, agentTile } from "./ui.js";
+import { slot, treeRow, branch, carry, tile, agentTile, pullRequestPill } from "./ui.js";
+import { commandSpace, createBackgroundReader, noticeFor, PullRequestPoll, statusFor } from "./pr.mjs";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -66,11 +67,13 @@ const FILTERS = [
   { id: "needs", label: "Needs you", icon: "alert" },
   { id: "agents", label: "Agents", icon: "bot" },
   { id: "servers", label: "Servers", icon: "server" },
+  { id: "prs", label: "PRs" },
 ];
 const EMPTY = {
   needs: "Nothing needs you.",
   agents: "No agent status yet. Agents show up here when they report their status. Older versions and agents inside tmux may not.",
   servers: "No servers yet. Servers started in Herdr and running Docker containers show here.",
+  prs: "No pull requests in these worktrees.",
 };
 const SPACE_ROW = 32;
 const ROW = 28;
@@ -115,16 +118,73 @@ export default class Agents extends View {
     this.servers.start(cx);
     this.autotitle = new AutoTitle();
     this.autotitle.start(cx);
+    this.pr = new PullRequestPoll(createBackgroundReader(exec), (key, value) => {
+      const status = shared("pr.status") ?? {};
+      setShared("pr.status", { ...status, [key]: { ...status[key], ...value } });
+    }, (row, previous, current) => this.pullRequestNotice(row, previous, current));
     // "agents-servers.jump" from a key (keys.json) or the palette (mod.json) opens Jump.
     if (!checking()) {
+      cx.timer.every(2000, (cx) => this.pollPullRequests(cx));
       cx.spawn(async (cx) => {
         for (;;) {
           const c = await nextCommand();
           if (c === "jump") this.openJump();
+          if (c === "pr") this.openPullRequest(null, cx);
+          const id = commandSpace(c);
+          if (id) {
+            const w = spaces().find(space => space.id === id);
+            if (w) this.openPullRequest(this.sp.ordered().find(row => row.w.id === id) ?? { w }, cx);
+          }
           cx.notify();
         }
       });
     }
+  }
+
+  pollPullRequests(cx) {
+    const candidates = this.sp.ordered().filter(({ g }) => g?.folder && g.upstream && g.branch !== "(detached)")
+      .map(({ g, w }) => ({ folder: g.folder, branch: g.branch, repo: g.repo, on: w.machine ?? null, space: w.id }));
+    cx.spawn(async () => { await this.pr.tick(candidates); });
+  }
+
+  pullRequestNotice(row, previous, current) {
+    const space = spaces().find(s => s.id === row.space);
+    if (!space) return;
+    const tabs = new Set(space.tabs.map(tab => tab.id));
+    const ps = panes().filter(p => tabs.has(p.tab) && p.terminal && p.branch === row.branch &&
+      (p.cwd === row.folder || p.cwd?.startsWith(`${row.folder}/`) || p.cwd?.startsWith(`${row.folder}\\`)));
+    const terminal = (ps.find(p => p.status) ?? ps.find(p => p.program?.shell))?.terminal;
+    const notice = noticeFor(row, previous, current, terminal);
+    if (notice) notify(notice);
+  }
+
+  openPullRequest(row, cx) {
+    const root = layout();
+    if (!find(root, "panel-body")?.children.some(child => child.id === "pull-request")) return;
+    const id = row?.w.id;
+    if (id) run("space.select", { id });
+    const space = id && spaces().find(s => s.id === id);
+    if (space && row.g) {
+      const tabs = new Set(space.tabs.map(tab => tab.id));
+      const matches = (p) => tabs.has(p.tab) && p.terminal && p.branch === row.g.branch &&
+        (p.cwd === row.g.folder || p.cwd?.startsWith(`${row.g.folder}/`) || p.cwd?.startsWith(`${row.g.folder}\\`));
+      const ps = panes(), current = ps.find(p => p.pane === focused()?.pane);
+      if (!current || !matches(current)) {
+        const first = ps.find(matches);
+        if (first) run("pane.focus", { pane: first.pane });
+      }
+    }
+    run("layout.show", { id: "panel" });
+    run("layout.select", { stack: "panel-body", child: "pull-request" });
+    // The tab bar may restore the destination's saved panel as the space switch lands.
+    if (id) cx.timer.after(200, () => {
+      if (!spaces().some(s => s.id === id && s.active)) return;
+      const latest = layout();
+      if (find(latest, "panel")?.hidden || find(latest, "panel-body")?.active !== "pull-request") {
+        run("layout.show", { id: "panel" });
+        run("layout.select", { stack: "panel-body", child: "pull-request" });
+      }
+    });
   }
 
   // Everything Jump can go to, from what the last render saw (`this.last`).
@@ -401,14 +461,17 @@ export default class Agents extends View {
     });
     const pinned = entries.filter((e) => e.pinned);
     const placed = this.servers.placed();
-    const nodes = buildTree(this.sp.ordered(), entries.filter((e) => !e.pinned), placed);
+    const background = shared("pr.status") ?? {}, currentPR = shared("pr.focused");
+    const ordered = this.sp.ordered().map(row => ({ ...row, pr: statusFor(row, background, currentPR) }));
+    const nodes = buildTree(ordered, entries.filter((e) => !e.pinned), placed);
     setAgentOrder(agentOrder(pinned, nodes));
     const kept = this.sp.colors(spaces());
     if (kept) setShared("space.colors", kept);
 
     const filter = this.filter;
     const view = filterTree(nodes, filter);
-    const counts = { all: entries.length + this.servers.count(), needs: entries.filter((e) => e.blocked).length, agents: entries.length, servers: this.servers.count() };
+    const counts = { all: entries.length + this.servers.count(), needs: entries.filter((e) => e.blocked).length, agents: entries.length, servers: this.servers.count(),
+      prs: ordered.filter(row => row.pr?.number).length };
 
     // A row reads "space · detail": the detail is a tab someone named or the
     // agent's own title, never an automatic tab number unless two rows would
@@ -542,7 +605,8 @@ export default class Agents extends View {
           .child(div().min_w(0).truncate().text_size(12).text_color(t.foreground).child(wt.g.branch)))
         .child(h_flex().flex_none().gap(5).text_size(11.5)
           .when(wt.g.ahead > 0, (el) => el.child(div().text_color(t.ansi2).child(`↑${wt.g.ahead}`)))
-          .when(wt.g.behind > 0, (el) => el.child(div().text_color(t.ansi1).child(`↓${wt.g.behind}`)))));
+          .when(wt.g.behind > 0, (el) => el.child(div().text_color(t.ansi1).child(`↓${wt.g.behind}`))))
+        .when(Boolean(wt.pr?.number), el => el.child(pullRequestPill(t, wt.w.id, wt.pr, cx => this.openPullRequest(wt, cx)))));
     };
 
     // The counts of a folded space: what needs you, then agents and servers.
@@ -567,6 +631,7 @@ export default class Agents extends View {
             .when(node.g.ahead > 0, (el) => el.child(div().text_color(t.ansi2).child(`↑${node.g.ahead}`)))
             .when(node.g.behind > 0, (el) => el.child(div().text_color(t.ansi1).child(`↓${node.g.behind}`)))
           : node.g ? gitTail(node.g, null, w.name, t) : div().flex_1())
+        .when(single(node) && Boolean(node.pr?.number), el => el.child(pullRequestPill(t, w.id, node.pr, cx => this.openPullRequest(node, cx))))
         // Folding is not a click on the row: the press stays off it.
         .child(div().id(`fold-${key}`).flex_none().p(3).rounded(4).hover((s) => s.bg(t.hover))
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
@@ -628,7 +693,7 @@ export default class Agents extends View {
     const lead = [];
     const note = this.servers.note();
     if (note && showsServers(filter)) lead.push(div().px(8).pb(4).flex_none().text_size(11).text_color(t.blocked).truncate().tooltip(note).child(note));
-    const shownPins = collapsed ? [] : filter === "servers" ? [] : filter === "needs" ? pinned.filter((e) => e.blocked) : pinned;
+    const shownPins = collapsed || filter === "servers" || filter === "prs" ? [] : filter === "needs" ? pinned.filter((e) => e.blocked) : pinned;
     if (shownPins.length) {
       const open = !this.folded.has("pinned");
       lead.push(this.groupRow(t, {
