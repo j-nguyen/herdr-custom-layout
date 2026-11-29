@@ -1,12 +1,14 @@
-// Modified from the agents mod that ships with Herdr (Apache License 2.0).
-// Adds a selector for the Agents and Servers lists.
-// Agents in grouped or priority views; parents take their most urgent sub-agent's place.
+// Modified from the agents and spaces mods that ship with Herdr (Apache License 2.0).
+// One sidebar tree: space -> worktrees -> "Agents" and "Servers" branches, with chips to filter it.
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout } from "herdr";
-import { Servers } from "./servers.js";
+import { Servers, serverCount } from "./servers.js";
 import { AutoTitle, AUTOTITLE_KEY, autotitleOn } from "./autotitle.js";
+import { SpaceGit, badge, gitTail } from "./spaces.js";
+import { buildTree, filterTree, agentOrder, summary, showsServers } from "./tree.js";
+import { slot, treeRow, branch, carry, tile } from "./ui.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -57,13 +59,22 @@ const kidStatus = (k, listed) => {
   const s = listed.get(k.address) ?? k.status;
   return s === "error" ? "blocked" : s === "done" ? "idle" : s;
 };
-const SORTS = [
-  { id: "priority", label: "Priority", icon: "clock" },
-  { id: "grouped", label: "Grouped by space", icon: "layers" },
+const FILTERS = [
+  { id: "all", label: "All" },
+  { id: "needs", label: "Needs you" },
+  { id: "agents", label: "Agents", icon: "bot" },
+  { id: "servers", label: "Servers", icon: "server" },
 ];
-const sortOf = () => SORTS.find((s) => s.id === shared("agents.sort")) ?? SORTS[0];
-const SECTION = { 4: "Needs you", 3: "Done", 2: "Working", 1: "Idle" };
-const SECTION_STATUS = { 4: "blocked", 3: "done", 2: "working" };
+const EMPTY = {
+  needs: "Nothing needs you.",
+  agents: "No agent status yet. Agents show up here when they report their status. Older versions and agents inside tmux may not.",
+  servers: "No servers yet. Servers started in Herdr and running Docker containers show here.",
+};
+const SPACE_ROW = 32;
+const ROW = 28;
+const KEPT_KEY = "sidebar.folded";
+// Folded until opened: the groups at the bottom.
+const KEPT_DEFAULT = ["unassigned", "docker"];
 
 function duration(ms) {
   const m = Math.floor(ms / 60000);
@@ -80,24 +91,36 @@ function icon(p, size, color) {
     : image(path).w(size).h(size).flex_none();
 }
 
-function agentBadge(p, t, size = 24) {
-  return h_flex().size(size).flex_none().rounded(6).bg(t.raised)
-    .items_center().justify_center().child(icon(p, size === 24 ? 17 : 14, t.foreground));
+// The agent's logo in a tile, with a dot in the corner for its state.
+function agentTile(p, t, status, size = 20) {
+  const color = status === "blocked" ? t.blocked : status === "working" ? t.working : status === "done" ? t.done : t.idle ?? t.dim;
+  return div().relative().size(size).flex_none()
+    .child(h_flex().size(size).rounded(5).bg(t.raised).items_center().justify_center().child(icon(p, size - 6, t.foreground)))
+    // No ring around the dot: a ring in one color looks wrong on a hovered or selected row.
+    .child(div().absolute().right(-2).bottom(-2).size(9).rounded(5).bg(color));
 }
+
+const chevron = (t, open) => svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(11).flex_none().text_color(t.dim);
 
 export default class Agents extends View {
   init(_props, cx) {
-    if (props()?.sortMenu) return;
-    this.activeList = "agents";
+    if (props()?.moreMenu) return;
+    this.filter = "all";
     this.scroll = ScrollHandle.new();
-    this.railScroll = ScrollHandle.new();
     this.folded = new Set();
+    // Spaces, Unassigned and Docker folded (the last two start folded), kept across restarts.
+    try {
+      const raw = localStorage.getItem(KEPT_KEY);
+      this.kept = new Set(raw === null ? KEPT_DEFAULT : JSON.parse(raw));
+    } catch { this.kept = new Set(KEPT_DEFAULT); }
     // Each agent's last state and when it changed (ms), kept across restarts.
     this.changed = JSON.parse(localStorage.getItem("changed") ?? "{}");
     this.pendingPins = JSON.parse(localStorage.getItem("pins") ?? "[]");
     if (!this.pendingPins.length) localStorage.removeItem("pins");
     this.migratingPins = new Set();
     cx.timer.every(30000, (cx) => cx.notify());
+    this.sp = new SpaceGit();
+    this.sp.init(cx);
     this.servers = new Servers();
     this.servers.start(cx);
     this.autotitle = new AutoTitle();
@@ -149,63 +172,67 @@ export default class Agents extends View {
     return RANK[a.status] ?? 0;
   }
 
-  selectList(list, cx) {
-    this.activeList = list;
+  // Space, Unassigned and Docker folds persist.
+  toggleKept(id, cx) {
+    this.kept.has(id) ? this.kept.delete(id) : this.kept.add(id);
+    localStorage.setItem(KEPT_KEY, JSON.stringify([...this.kept]));
+    cx.notify();
+  }
+
+  toggleFolded(id, cx) {
+    this.folded.has(id) ? this.folded.delete(id) : this.folded.add(id);
+    cx.notify();
+  }
+
+  setFilter(id, cx) {
+    if (this.filter === id) return;
+    this.filter = id;
     this.hovered = null;
     this.servers.hovered = null;
     this.scroll.scroll_to_item(0);
     cx.notify();
   }
 
-  selector(t, sort, needsYou) {
-    const serversActive = this.activeList === "servers";
-    const serverCount = this.servers.count();
-    const tab = (id, label) => {
-      const selected = this.activeList === id;
-      return h_flex().id(`sidebar-${id}`).h(24).flex_1().min_w(0).px(5).gap(4)
-        .items_center().justify_center().rounded(5).cursor_pointer()
-        .text_size(11.5).font_medium().text_color(selected ? t.foreground : t.muted)
-        .hover((s) => s.bg(t.hover))
-        .when(selected, (el) => el.bg(t.selected))
-        .on_click((_e, cx) => {
-          if (!selected) this.selectList(id, cx);
-        })
-        .child(div().min_w(0).truncate().child(label));
-    };
-
-    const agentsTab = tab("agents", "Agents").when(serversActive && needsYou, (el) => el
-      .tooltip("Needs you")
-      .child(div().size(6).flex_none().rounded(3).bg(t.blocked)));
-    const serversTab = tab("servers", "Servers").when(serverCount > 0, (el) => el
-      .child(div().flex_none().text_size(11).text_color(t.dim).child(String(serverCount))));
-
-    return h_flex().px(8).py(6).gap(6).flex_none().items_center()
-      .child(h_flex().flex_1().min_w(0).p(2).gap(2).rounded(7).bg(t.surface)
-        .child(agentsTab).child(serversTab))
-      .when(serversActive, (el) => el.child(this.servers.refreshButton(t)))
-      .when(!serversActive, (el) => el.child(
-        h_flex().id("ag-sort").size(24).flex_none().items_center().justify_center().rounded(5)
-          .text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
-          .on_click(() => openOverlay({ mod: "agents-servers", kind: "popup", width: 220, height: 186, props: { sortMenu: true } }))
-          .tooltip(`Sort agents: ${sort.label}${autotitleOn() ? " · naming tabs after agents" : ""}`)
-          .child(svg(`mods/workspace-chrome/${sort.icon}.svg`).size(14))));
+  iconButton(t, id, tip, onClick, child) {
+    return h_flex().id(id).size(24).flex_none().items_center().justify_center().rounded(5)
+      .text_size(14).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .tooltip(tip).on_click(onClick).child(child);
   }
 
-  scrollArea(collapsed) {
-    return v_flex().id("ag-list").flex_1().min_h(0).px(collapsed ? 0 : 8)
-      .overflow_y_scrollbar().mode("always").track_scroll(collapsed ? this.railScroll : this.scroll);
+  // "Spaces", then new space, scan again (servers and git) and the menu.
+  header(t) {
+    return h_flex().h(34).pl(16).pr(8).gap(2).flex_none().items_center()
+      .child(div().flex_1().text_size(11.5).text_color(t.dim).child("Spaces"))
+      .child(this.iconButton(t, "sb-new", "New space", () => run("space.new"), svg("mods/workspace-chrome/plus.svg").size(14)))
+      .child(this.iconButton(t, "sb-refresh", "Scan servers and git again", (_e, cx) => {
+        this.servers.scan(cx);
+        this.sp.refreshNow(cx);
+      }, "↻"))
+      .child(this.iconButton(t, "sb-more", `More${autotitleOn() ? " · naming tabs after agents" : ""}`,
+        () => openOverlay({ mod: "agents-servers", kind: "popup", width: 220, height: 56, props: { moreMenu: true } }), "⋯"));
+  }
+
+  // All / Needs you / Agents / Servers: what the tree shows.
+  chips(t, counts) {
+    return h_flex().px(10).pb(8).gap(4).flex_none().items_center().border_b(1).border_color(t.border)
+      .children(FILTERS.map((f) => {
+        const on = this.filter === f.id;
+        const n = counts[f.id];
+        return h_flex().id(`chip-${f.id}`).h(22).px(8).gap(5).flex_none().items_center().rounded(11).cursor_pointer()
+          .text_size(12).text_color(on ? t.foreground : t.muted)
+          .when(on, (el) => el.bg(t.selected))
+          .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
+          .tooltip(f.label)
+          .on_click((_e, cx) => this.setFilter(f.id, cx))
+          .when(f.id === "needs" && n > 0, (el) => el.child(div().size(6).flex_none().rounded(3).bg(t.blocked)))
+          .when(Boolean(f.icon), (el) => el.child(svg(`mods/agents-servers/${f.icon}.svg`).size(12).flex_none()))
+          .when(!f.icon, (el) => el.child(f.label))
+          .when(n > 0, (el) => el.child(div().text_size(11).text_color(t.dim).child(String(n))));
+      }));
   }
 
   railControls(t) {
     return v_flex().flex_none().items_center()
-      .child(h_flex().id("sidebar-servers-shortcut").size(26).flex_none().items_center().justify_center()
-        .rounded(5).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .tooltip("Servers")
-        .on_click((_e, cx) => {
-          this.selectList("servers", cx);
-          toggleSidebar();
-        })
-        .child(svg("mods/workspace-chrome/server.svg").size(14)))
       .child(h_flex().h(28).items_center().justify_center()
         .child(div().id("collapse").text_size(13).text_color(t.dim)
           .hover((s) => s.text_color(t.foreground))
@@ -213,31 +240,12 @@ export default class Agents extends View {
           .child("»")));
   }
 
-  sortMenu(t) {
-    const on = sortOf().id;
+  moreMenu(t) {
     return v_flex()
       .w_full()
       .p(5)
       .bg(t.popover)
       .text_size(12.8)
-      .child(div().px(8).pt(4).pb(6).text_size(11).text_color(t.dim).child("Sort agents"))
-      .children(SORTS.map((s) => h_flex()
-        .id(`sort-${s.id}`)
-        .h(31)
-        .px(8)
-        .gap(9)
-        .rounded(7)
-        .items_center()
-        .text_color(t.foreground)
-        .hover((el) => el.bg(t.hover))
-        .on_click(() => {
-          setShared("agents.sort", s.id);
-          closeOverlay(props().overlay);
-        })
-        .child(svg(`mods/workspace-chrome/${s.icon}.svg`).size(14).flex_none().text_color(t.muted))
-        .child(div().flex_1().child(s.label))
-        .when(s.id === on, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(14).flex_none().text_color(t.foreground)))))
-      .child(div().mx(8).my(5).h(1).bg(t.border))
       .child(h_flex()
         .id("autotitle")
         .h(31)
@@ -273,48 +281,58 @@ export default class Agents extends View {
     });
   }
 
-  subRow(t, s, shown, compact) {
+  // `prefix`: the marks of the agent row above it (its own level included, so its lines run past it).
+  subRow(t, s, shown, prefix) {
     const k = s.t;
     const st = kidStatus(k, this.listed);
-    const pic = agentBadge(k.program, t, 20);
     const on = k.address === shown;
-    return h_flex()
+    // One blank level puts the lines under the parent's tile.
+    const marks = [...prefix, " ", ...s.lines.map((l) => l || " ")];
+    return treeRow(t, marks, ROW, slot(marks, ROW)
       .id(`sub-${k.address}`)
-      .pl(39)
-      .pr(8)
-      .rounded(8)
-      .h(26)
-      .flex_none()
-      .gap(0)
-      .items_center()
       .text_size(12.5)
       .when(on, (el) => el.bg(t.raised))
       .hover((s) => s.bg(t.hover))
       .on_click(() => (this.listed.has(k.address) ? run("pane.focus", { terminal: k.address }) : this.peek(k.address)))
-      .children(s.lines.map(l => div().self_start().mt(-4).w(9).h(17).mr(4).flex_none()
-        .when(Boolean(l), el => el.border_l(1.5).border_color(t.input))
-        .when(l === "└" || l === "├", el => el.border_b(1.5).rounded_bl(6))))
-      .when(Boolean(pic), el => el.child(div().mr(8).child(pic)))
-      .child(div().flex_1().truncate().text_color(on ? t.foreground : t.muted).child(k.name || k.template || k.program?.name || k.address))
-      .child(this.status(t, { status: st }, compact));
+      .child(h_flex().flex_1().min_w(0).gap(8).items_center()
+        .child(agentTile(k.program, t, st))
+        .child(div().flex_1().truncate().text_color(on ? t.foreground : t.muted).child(k.name || k.template || k.program?.name || k.address))
+        .child(this.status(t, { status: st }))));
   }
 
-  // compact: a ! for blocked where a header already says "Needs you".
-  status(t, a, compact = false) {
+  status(t, a) {
     const color = t[a.status] ?? t.dim;
-    if (a.status === "working") return svg("mods/workspace-chrome/spinner.svg").size(12).mx(1).flex_none().text_color(t.working).spin(900);
-    if (a.status === "blocked" && compact) return div().size(14).flex_none().rounded(4).bg(t.blocked + "26").text_size(10.5).font_bold().text_color(t.blocked).flex().items_center().justify_center().child("!");
-    if (a.status === "blocked") return div().flex_none().px(6).h(18).rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).flex().items_center().child("Needs you");
-    // Idle: a ring; done: a dot.
+    if (a.status === "working") return svg("mods/agents-servers/loader.svg").size(12).mx(1).flex_none().text_color(t.working).spin(900);
+    if (a.status === "blocked") {
+      return h_flex().flex_none().px(6).h(18).gap(3).rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).items_center()
+        .child(svg("mods/agents-servers/alert.svg").size(11).flex_none())
+        .child("Needs you");
+    }
+    // Idle: a ring; done: a check.
     if (a.status === "idle") return div().size(7).mx(3).flex_none().rounded(4).border(1.5).border_color(t.idle ?? t.dim);
-    return div().size(7).mx(3).flex_none().rounded(4).bg(a.status === "done" ? color : t.dim + "00");
+    if (a.status === "done") return svg("mods/agents-servers/check.svg").size(12).mx(1).flex_none().text_color(color);
+    return div().size(7).mx(3).flex_none().rounded(4).bg(t.dim + "00");
+  }
+
+  // A branch's header ("Agents 2", "Servers 3", "Pinned"); it folds the branch. Folded, it says
+  // what needs you.
+  groupRow(t, { id, marks, iconPath, label, count, blocked = 0, open, onToggle }) {
+    return treeRow(t, marks, 24, slot(marks, 24).id(`grp-${id}`).rounded(6)
+      .cursor_pointer().hover((s) => s.bg(t.hover))
+      .on_click(onToggle)
+      .child(h_flex().flex_1().min_w(0).gap(6).items_center().text_size(11).font_medium().text_color(t.dim)
+        .child(svg(iconPath).size(12).flex_none())
+        .child(div().min_w(0).truncate().child(label))
+        .child(div().text_size(11).child(String(count)))
+        .child(div().flex_1())
+        .when(!open && blocked > 0, (el) => el.child(div().flex_none().text_size(11).text_color(t.blocked).child(`●${blocked}`)))
+        .child(chevron(t, open))));
   }
 
   render(cx) {
     const t = theme();
-    if (props()?.sortMenu) return this.sortMenu(t);
+    if (props()?.moreMenu) return this.moreMenu(t);
     const collapsed = narrow();
-    const sort = sortOf();
     let list = agents();
     this.listed = new Map(list.map((a) => [a.address, a.status]));
     const all = terminals();
@@ -322,34 +340,47 @@ export default class Agents extends View {
     const shown = focused()?.agent;
     const now = Date.now();
     this.track(list, now);
+    const subsOf = new Map(list.map((a) => [a.address, this.tree(all, a.address)]));
     // A kept sub-agent (one with a pane) is in agents() too: where a tree shows
     // it, it gets no row of its own, unless it's pinned.
-    const nested = new Set(collapsed ? [] : list.flatMap((a) => this.tree(all, a.address).map((s) => s.t.address)));
+    const nested = new Set(collapsed ? [] : list.flatMap((a) => subsOf.get(a.address).map((s) => s.t.address)));
     list = list.filter((a) => a.pinned || !nested.has(a.address));
     const tabCounts = new Map();
     for (const a of list) tabCounts.set(a.tab, (tabCounts.get(a.tab) ?? 0) + 1);
-    const byPriority = sort.id === "priority";
-    const urgency = new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...this.tree(all, a.address).map((s) => RANK[kidStatus(s.t, this.listed)] ?? 0))]));
-    const rankOf = (a) => urgency.get(a.address);
-    if (byPriority) list = [...list].sort((x, y) => rankOf(y) - rankOf(x) || this.since(y) - this.since(x) || y.seq - x.seq);
-    const pinned = list.filter((a) => a.pinned);
-    const rest = list.filter((a) => !a.pinned);
-    list = [...pinned, ...rest];
-    setAgentOrder(list.map((a) => a.address));
+    // What the tree knows of an agent: where it is, and whether it or a sub-agent needs you or works.
+    const entries = list.map((a) => {
+      const sts = [a.status, ...subsOf.get(a.address).map((s) => kidStatus(s.t, this.listed))];
+      return { a, address: a.address, space: a.space, pinned: Boolean(a.pinned), blocked: sts.includes("blocked"), working: sts.includes("working") };
+    });
+    const pinned = entries.filter((e) => e.pinned);
+    const placed = this.servers.placed();
+    const nodes = buildTree(this.sp.ordered(), entries.filter((e) => !e.pinned), placed);
+    setAgentOrder(agentOrder(pinned, nodes));
+    const kept = this.sp.colors(spaces());
+    if (kept) setShared("space.colors", kept);
 
-    const root = v_flex().size_full().min_h(0).bg(t.chrome).border_t(1).border_color(t.border).text_size(13);
-    const scroll = this.scrollArea(collapsed);
-    if (!collapsed) root.child(this.selector(t, sort, list.some((a) => rankOf(a) === RANK.blocked)));
-    if (!collapsed && this.activeList === "servers") {
-      return root.child(scroll.children(this.servers.rows(t)));
+    const filter = this.filter;
+    const view = filterTree(nodes, filter);
+    const counts = { all: 0, needs: entries.filter((e) => e.blocked).length, agents: entries.length, servers: this.servers.count() };
+
+    // A row reads "space · detail": the detail is a tab someone named or the
+    // agent's own title, never an automatic tab number unless two rows would
+    // otherwise read the same.
+    // Read the pane snapshot once: every host read copies the whole list into JS.
+    const leads = leadPanes(panes());
+    const tabs = new Map(spaces().flatMap(s => s.tabs).map(tab => [tab.id, tab]));
+    const labels = new Map(list.map(a => {
+      const tab = tabs.get(a.tab);
+      const many = tabCounts.get(a.tab) > 1;
+      return [a.address, tab ? title(many ? { ...tab, named: false } : tab, many ? a : leads.get(a.tab)) : (a.title || a.program?.name || "")];
+    }));
+    const label = (a) => labels.get(a.address);
+    const detail = new Map(list.map(a => [a.address, /^\d+$/.test(label(a)) ? null : label(a)]));
+    const seen = {};
+    for (const a of list) { const k = `${a.space_name}\u0000${detail.get(a.address) ?? ""}`; seen[k] = (seen[k] ?? 0) + 1; }
+    for (const a of list) {
+      if (detail.get(a.address) == null && seen[`${a.space_name}\u0000`] > 1) detail.set(a.address, label(a));
     }
-
-    const withKids = (a, i) => {
-      const subs = collapsed ? [] : this.tree(all, a.address);
-      const r = row(a, i, subs);
-      if (this.folded.has(a.address)) return [r];
-      return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority))];
-    };
 
     // The fold chevron; folded, the count too, colored by the most urgent one.
     const fold = (a, subs) => {
@@ -370,51 +401,20 @@ export default class Agents extends View {
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
         .on_click((_e, cx) => {
           cx.stop_propagation();
-          open ? this.folded.add(a.address) : this.folded.delete(a.address);
-          cx.notify();
+          this.toggleFolded(a.address, cx);
         })
-        .child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(11).flex_none())
+        .child(chevron(t, open).text_color(open ? t.dim : (t[top] ?? t.dim)))
         .when(!open, (el) => el.child(String(subs.length)));
     };
 
-    // A row reads "space \u00b7 detail": the detail is a tab someone named or the
-    // agent's own title, never an automatic tab number unless two rows would
-    // otherwise read the same.
-    // Read the pane snapshot once: every host read copies the whole list into JS.
-    const leads = leadPanes(panes());
-    const tabs = new Map(spaces().flatMap(s => s.tabs).map(tab => [tab.id, tab]));
-    const labels = new Map(list.map(a => {
-      const tab = tabs.get(a.tab);
-      const many = tabCounts.get(a.tab) > 1;
-      return [a.address, tab ? title(many ? { ...tab, named: false } : tab, many ? a : leads.get(a.tab)) : (a.title || a.program?.name || "")];
-    }));
-    const label = (a) => labels.get(a.address);
-    const detail = new Map(list.map(a => [a.address, /^\d+$/.test(label(a)) ? null : label(a)]));
-    const seen = {};
-    for (const a of list) { const k = `${a.space_name}\u0000${detail.get(a.address) ?? ""}`; seen[k] = (seen[k] ?? 0) + 1; }
-    for (const a of list) {
-      if (detail.get(a.address) == null && seen[`${a.space_name}\u0000`] > 1) detail.set(a.address, label(a));
-    }
-
-    const row = (a, i, subs = []) => {
-      const pic = agentBadge(a.program, t);
+    // An agent: its row, and under it (unless folded) its sub-agents. `marks`: the row's place in the
+    // tree; `inside`: the marks its sub-agents' lines start from. A pinned agent is `full`: it
+    // has no space above it, so its row says which.
+    const agentRows = (a, marks, inside, full) => {
+      const subs = collapsed ? [] : subsOf.get(a.address);
       const more = detail.get(a.address);
       // An agent on another machine (`vps/t7`) says which.
       const machine = a.address.includes("/") ? a.address.split("/")[0] : null;
-      if (collapsed) {
-        return h_flex()
-          .id(`ag-${a.address}`)
-          .h(26)
-          .px(4)
-          .flex_none()
-          .items_center()
-          .gap(2)
-          .hover((s) => s.bg(t.hover))
-          .on_click(() => run("pane.focus", { pane: a.pane }))
-          .tooltip(`${a.program?.name ?? "Agent"} · ${a.space_name || label(a)} · ${a.status}`)
-          .child(agentBadge(a.program, t, 20))
-          .child(h_flex().w(14).flex_none().items_center().justify_center().child(this.status(t, a, true)));
-      }
       const when = this.since(a);
       const idle = a.status === "idle" && !a.focused;
       const isPinned = a.pinned;
@@ -435,18 +435,10 @@ export default class Agents extends View {
           cx.notify();
         })
         .child(svg(`mods/workspace-chrome/${isPinned ? "pin-off" : "pin"}.svg`).size(13));
-      // Under a space header the space goes without saying; an automatic tab number says nothing.
-      // Without a space header above (priority, pinned) the row names its space.
-      const full = byPriority || isPinned;
+      // Under a space the space goes without saying; an automatic tab number says nothing.
       const name = full ? a.space_name || label(a) : more ?? (/^\d+$/.test(label(a)) ? a.program?.name || label(a) : label(a));
-      return h_flex()
+      const row = treeRow(t, marks, ROW, slot(marks, ROW)
         .id(`ag-${a.address}`)
-        .px(8)
-        .h(30)
-        .flex_none()
-        .rounded(8)
-        .items_center()
-        .gap(9)
         .when(a.focused, (el) => el.bg(t.selected))
         .cursor_pointer()
         .hover((s) => s.bg(t.hover))
@@ -456,67 +448,221 @@ export default class Agents extends View {
           cx.notify();
         })
         .on_click(() => run("pane.focus", { pane: a.pane }))
-        .when(Boolean(pic), el => el.child(div().id(`agent-fold-${a.address}`)
-          .when(subs.length > 0, el => el.on_click((_e, cx) => {
-            cx.stop_propagation();
-            this.folded.has(a.address) ? this.folded.delete(a.address) : this.folded.add(a.address);
-            cx.notify();
-          })).child(pic)))
-        .child(h_flex().flex_1().min_w(0).gap(5).items_center()
-          .child(div().min_w(0).max_w(full && more ? 120 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(name))
-          .when(full && Boolean(more), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`\u00b7 ${more}`))))
-        .when(Boolean(machine), el => el.child(div().text_size(10).text_color(t.dim).child(machine)))
-        .when(subs.length > 0, el => el.child(fold(a, subs)))
-        .when(this.hovered === a.address, el => el.child(pin))
-        .when(this.hovered !== a.address && Boolean(when), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))))
-        .child(this.status(t, a, byPriority && !isPinned));
+        .child(h_flex().flex_1().min_w(0).gap(8).items_center()
+          .child(div().id(`agent-fold-${a.address}`)
+            .when(subs.length > 0, el => el.on_click((_e, cx) => {
+              cx.stop_propagation();
+              this.toggleFolded(a.address, cx);
+            })).child(agentTile(a.program, t, a.status)))
+          .child(h_flex().flex_1().min_w(0).gap(5).items_center()
+            .child(div().min_w(0).max_w(full && more ? 120 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(name))
+            .when(full && Boolean(more), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`· ${more}`))))
+          .when(Boolean(machine), el => el.child(div().text_size(10).text_color(t.dim).child(machine)))
+          .when(subs.length > 0, el => el.child(fold(a, subs)))
+          .when(this.hovered === a.address, el => el.child(pin))
+          .when(this.hovered !== a.address && Boolean(when), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))))
+          .child(this.status(t, a))));
+      if (this.folded.has(a.address)) return [row];
+      return [row, ...subs.map((s) => this.subRow(t, s, shown, inside))];
     };
 
-    // Groups in list order: spaces (grouped) or priority sections. Agents of a
-    // space are next to each other in agents(), so neighbours make a group.
-    const groups = pinned.length ? [{ id: "pinned", label: "Pinned", status: null, members: pinned }] : [];
-    for (const a of rest) {
-      const r = rankOf(a) || RANK.idle;
-      const id = byPriority ? `sec-${r}` : `sp-${a.space}`;
-      if (groups.at(-1)?.id === id) groups.at(-1).members.push(a);
-      else groups.push({ id, label: byPriority ? SECTION[r] : a.space_name || "", status: byPriority ? SECTION_STATUS[r] : null, members: [a] });
+    // The "Agents N" and "Servers N" branches of one worktree (or of a space with no worktrees).
+    // `x`: { agents, servers }. Each pushes its rows through `push(element, isActive)`.
+    const groups = (x, prefix, push) => {
+      const found = [];
+      if (x.agents.length) found.push("agents");
+      const servers = serverCount(x.servers);
+      if (servers) found.push("servers");
+      found.forEach((kind, gi) => {
+        const id = `${x.w.id}:${kind}`;
+        const marks = branch(prefix, gi, found.length);
+        const inside = carry(prefix, gi, found.length);
+        const open = !this.folded.has(id);
+        const isAgents = kind === "agents";
+        push(this.groupRow(t, {
+          id,
+          marks,
+          iconPath: `mods/agents-servers/${isAgents ? "bot" : "server"}.svg`,
+          label: isAgents ? "Agents" : "Servers",
+          count: isAgents ? x.agents.length : servers,
+          blocked: isAgents ? x.agents.filter((e) => e.blocked).length : 0,
+          open,
+          onToggle: (_e, cx) => this.toggleFolded(id, cx),
+        }), false);
+        if (!open) return;
+        if (isAgents) {
+          x.agents.forEach((e, ai) => {
+            for (const el of agentRows(e.a, branch(inside, ai, x.agents.length), carry(inside, ai, x.agents.length), false)) push(el, false);
+          });
+        } else {
+          for (const el of this.servers.rowsOf(x.servers, t, inside)) push(el, false);
+        }
+      });
+    };
+
+    // A worktree: the main checkout (a dot on a line) or a linked one (a branch), its branch and ahead/behind.
+    const worktreeRow = (wt, marks) => {
+      const on = wt.w.active;
+      return treeRow(t, marks, ROW, slot(marks, ROW).id(`wt-${wt.w.id}`)
+        .cursor_pointer()
+        .when(on, (el) => el.bg(t.selected))
+        .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
+        .tooltip(wt.w.name)
+        .on_click(() => run("space.select", { id: wt.w.id }))
+        .on_mouse_down("right", () => this.sp.menu(wt.w))
+        .child(h_flex().flex_1().min_w(0).gap(8).items_center()
+          .child(tile(t, wt.main ? "git-commit" : "git-branch", on ? t.foreground : t.muted))
+          .child(div().min_w(0).truncate().text_size(12).text_color(t.foreground).child(wt.g.branch)))
+        .child(h_flex().flex_none().gap(5).text_size(11.5)
+          .when(wt.g.ahead > 0, (el) => el.child(div().text_color(t.ansi2).child(`↑${wt.g.ahead}`)))
+          .when(wt.g.behind > 0, (el) => el.child(div().text_color(t.ansi1).child(`↓${wt.g.behind}`)))));
+    };
+
+    // The counts of a folded space: what needs you, then agents and servers.
+    const counted = (sum) => h_flex().flex_none().gap(8).items_center().text_size(11).text_color(t.dim)
+      .when(sum.blocked > 0, (el) => el.child(div().text_color(t.blocked).child(`●${sum.blocked}`)))
+      .when(sum.agents > 0, (el) => el.child(h_flex().gap(3).items_center().child(svg("mods/agents-servers/bot.svg").size(11).flex_none()).child(String(sum.agents))))
+      .when(sum.servers > 0, (el) => el.child(h_flex().gap(3).items_center().child(svg("mods/agents-servers/server.svg").size(11).flex_none()).child(String(sum.servers))));
+
+    // A space: its badge, name and git tail (folded: the counts), a chevron that folds it. Click selects
+    // it, drag moves it, right-click opens its menu (all through SpaceGit.draggable).
+    const spaceRow = (node, open, sum, on) => {
+      const w = node.w;
+      const key = `space:${w.id}`;
+      const row = h_flex().id(`space-${w.id}`).px(8).h(SPACE_ROW).flex_none().gap(8).items_center().rounded(8)
+        .when(on, (el) => el.bg(t.selected))
+        .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
+        .child(badge(w, t))
+        .child(div().flex_initial().min_w(48).truncate().font_semibold().text_color(t.foreground).child(w.name))
+        .child(!open ? h_flex().flex_1().min_w(0).justify_end().child(counted(sum))
+          // The checkout rows below say the branch; the space row keeps only ahead/behind.
+          : node.worktrees ? h_flex().flex_1().min_w(0).gap(5).justify_end().text_size(11.5)
+            .when(node.g.ahead > 0, (el) => el.child(div().text_color(t.ansi2).child(`↑${node.g.ahead}`)))
+            .when(node.g.behind > 0, (el) => el.child(div().text_color(t.ansi1).child(`↓${node.g.behind}`)))
+          : node.g ? gitTail(node.g, null, w.name, t) : div().flex_1())
+        // Folding is not a click on the row: the press stays off it.
+        .child(div().id(`fold-${key}`).flex_none().p(3).rounded(4).hover((s) => s.bg(t.hover))
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_mouse_up("left", (_e, cx) => {
+            cx.stop_propagation();
+            this.toggleKept(key, cx);
+          })
+          .child(chevron(t, open)));
+      return this.sp.draggable(row, w, node.i, t);
+    };
+
+    // One top-level space in the list: its children, and where among them the active space is.
+    const drawNode = (node) => {
+      const sum = summary(node);
+      const anyActive = node.w.active || Boolean(node.worktrees?.some((x) => x.w.active));
+      if (collapsed) {
+        const pip = sum.blocked > 0 ? t.blocked : sum.working > 0 ? t.working : null;
+        const cell = h_flex().id(`space-${node.w.id}`).relative().w(32).h(32).rounded(6).justify_center().items_center()
+          .when(anyActive, (el) => el.bg(t.selected))
+          .when(!anyActive, (el) => el.hover((s) => s.bg(t.hover)))
+          .on_click(() => run("space.select", { id: node.w.id }))
+          .tooltip(`${node.w.name} · ${sum.agents} agents · ${sum.servers} servers`)
+          .child(badge(node.w, t, 22))
+          .when(Boolean(pip), (el) => el.child(div().absolute().right(2).top(2).size(8).rounded(4).border(2).border_color(t.chrome).bg(pip)))
+          .when(sum.servers > 0, (el) => el.child(div().absolute().right(0).bottom(0).px(3).rounded(4).bg(t.raised)
+            .text_size(9).text_color(t.muted).child(String(sum.servers))));
+        return { items: [h_flex().flex_none().justify_center().child(cell)], active: anyActive ? 0 : -1 };
+      }
+      const open = !this.kept.has(`space:${node.w.id}`);
+      const items = [];
+      let active = -1;
+      const push = (el, isActive) => {
+        if (isActive && active < 0) active = items.length;
+        items.push(el);
+      };
+      // Folded, the space row stands for whatever is active inside; a repo's active row is its worktree's.
+      push(spaceRow(node, open, sum, !node.worktrees || !open ? anyActive : false), !open && anyActive);
+      if (!open) return { items, active };
+      if (node.worktrees) {
+        node.worktrees.forEach((wt, wi) => {
+          push(worktreeRow(wt, branch([], wi, node.worktrees.length)), wt.w.active);
+          groups(wt, carry([], wi, node.worktrees.length), push);
+        });
+      } else {
+        groups(node, [], push);
+      }
+      return { items, active };
+    };
+
+    // Above the tree: a note from the scan, and the pinned agents.
+    const lead = [];
+    const note = this.servers.note();
+    if (note && showsServers(filter)) lead.push(div().px(8).pb(4).flex_none().text_size(11).text_color(t.blocked).truncate().tooltip(note).child(note));
+    const shownPins = collapsed ? [] : filter === "servers" ? [] : filter === "needs" ? pinned.filter((e) => e.blocked) : pinned;
+    if (shownPins.length) {
+      const open = !this.folded.has("pinned");
+      lead.push(this.groupRow(t, {
+        id: "pinned", marks: [], iconPath: "mods/workspace-chrome/pin.svg", label: "Pinned", count: shownPins.length,
+        blocked: shownPins.filter((e) => e.blocked).length, open, onToggle: (_e, cx) => this.toggleFolded("pinned", cx),
+      }));
+      if (open) for (const e of shownPins) lead.push(...agentRows(e.a, [], [], true));
     }
 
-    // A group's header; it folds the group. Folded, it says how many and the most urgent state.
-    const header = (g) => {
-      const open = !this.folded.has(g.id);
-      const top = g.members.reduce((m, a) => ((RANK[a.status] ?? 0) > (RANK[m] ?? 0) ? a.status : m), null);
-      return h_flex()
-        .id(g.id)
-        .px(8)
-        .pt(8)
-        .h(30)
-        .flex_none()
-        .gap(6)
-        .items_center()
-        .text_size(11)
-        .font_medium()
-        .cursor_pointer()
-        .hover((s) => s.text_color(t.foreground))
-        .on_click((_e, cx) => {
-          open ? this.folded.add(g.id) : this.folded.delete(g.id);
-          cx.notify();
-        })
-        .child(div().truncate().text_color(t[g.status] ?? t.dim).child(g.label))
-        .when(byPriority || !open, (el) => el.child(div().text_color(t.dim).child(String(g.members.length))))
-        .child(div().flex_1())
-        .when(!open, (el) => el
-          .when(!byPriority && top && top !== "idle", (el) => el.child(this.status(t, { status: top }, true)))
-          .child(svg("mods/workspace-chrome/chevron-right.svg").size(11).flex_none().text_color(t.dim)));
-    };
-    const rows = collapsed
-      ? list.flatMap(withKids)
-      : groups.flatMap((g) => [header(g), ...(this.folded.has(g.id) ? [] : g.members.flatMap(withKids))]);
+    const body = this.sp.sections(view, drawNode, t, collapsed, filter !== "all");
+    const items = [...lead, ...body];
+    const activeAt = this.sp.activeAt >= 0 ? lead.length + this.sp.activeAt : -1;
 
-    return root.child(scroll
-      .when(list.length === 0 && !collapsed, (el) => el.child(div().px(4).flex_none().text_size(12).text_color(t.dim)
-        .child("No agent status yet. Agents show up here when they report their status. Older versions and agents inside tmux may not.")))
-      .children(rows))
+    // Agents that belong to no space the list knows (one still being made), and the servers that
+    // belong to none: Unassigned ports and Docker, folded unless opened.
+    const bottom = [];
+    if (!collapsed) {
+      const stray = view.stray ?? [];
+      if (stray.length) {
+        const open = !this.folded.has("stray");
+        bottom.push(this.groupRow(t, {
+          id: "stray", marks: [], iconPath: "mods/agents-servers/bot.svg", label: "Agents", count: stray.length,
+          blocked: stray.filter((e) => e.blocked).length, open, onToggle: (_e, cx) => this.toggleFolded("stray", cx),
+        }));
+        if (open) stray.forEach((e, i) => bottom.push(...agentRows(e.a, branch([], i, stray.length), carry([], i, stray.length), false)));
+      }
+      if (showsServers(filter)) {
+        const { projects, loose } = this.servers.split(placed.docker);
+        const groupsAtBottom = [
+          { id: "unassigned", label: "Unassigned", icon: "unlink", x: { ports: placed.unassigned }, count: placed.unassigned.length },
+          { id: "docker", label: "Docker", icon: "box", x: { projects, loose }, count: placed.docker.length },
+        ].filter((g) => g.count > 0);
+        groupsAtBottom.forEach((g, gi) => {
+          const open = !this.kept.has(g.id);
+          if (gi === 0) bottom.push(div().flex_none().mx(6).my(6).h(1).bg(t.border));
+          bottom.push(h_flex().id(`bottom-${g.id}`).px(8).h(SPACE_ROW).flex_none().gap(8).items_center().rounded(8)
+            .cursor_pointer().hover((s) => s.bg(t.hover))
+            .on_click((_e, cx) => this.toggleKept(g.id, cx))
+            .child(h_flex().size(22).flex_none().rounded(6).bg(t.raised).items_center().justify_center()
+              .child(svg(`mods/agents-servers/${g.icon}.svg`).size(14).text_color(t.dim)))
+            .child(div().flex_1().min_w(0).truncate().font_medium().text_color(t.muted).child(g.label))
+            .child(div().flex_none().text_size(11).text_color(t.dim).child(String(g.count)))
+            .child(chevron(t, open)));
+          if (open) bottom.push(...this.servers.rowsOf(g.x, t, []));
+        });
+      }
+    }
+    items.push(...bottom);
+    if (!items.length && EMPTY[filter]) {
+      items.push(div().px(8).py(4).flex_none().text_size(12).text_color(t.dim).child(EMPTY[filter]));
+    }
+
+    // Bring the active space into view when it, or its place in the list, changes; a row already in view stays put.
+    this.activeTotal = activeAt;
+    const active = spaces().find(p => p.active)?.id;
+    if (active !== this.revealed || activeAt !== this.revealedAt) {
+      this.revealed = active;
+      this.revealedAt = activeAt;
+      if (activeAt >= 0) this.scroll.scroll_to_item(activeAt);
+    }
+
+    const root = v_flex().size_full().min_h(0).bg(t.chrome).border_t(1).border_color(t.border).text_size(13);
+    if (!collapsed) root.child(this.header(t)).child(this.chips(t, counts));
+    return root.child(v_flex().id("ag-list").flex_1().min_h(0).px(collapsed ? 0 : 8).pb(collapsed ? 0 : 14)
+      .overflow_y_scrollbar().mode("always").track_scroll(this.scroll)
+      // A block above growing, or the window resizing, shrinks this list and can push the active space out.
+      .on_size_change((_size, cx) => { if (this.activeTotal >= 0) { this.scroll.scroll_to_item(this.activeTotal); cx.notify(); } })
+      .on_mouse_up("left", (_e, cx) => { this.sp.pressed = null; cx.notify(); })
+      .children(items))
       .when(collapsed, (el) => el.child(this.railControls(t)));
   }
 }

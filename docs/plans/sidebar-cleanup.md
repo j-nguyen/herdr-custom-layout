@@ -22,12 +22,15 @@ Make the lower-left pane easier to scan.
 
 ## Decisions
 
-- **D1.** Show one list under a fixed Agents and Servers selector. Start on Agents. Reset scroll on switches.
+- **D1.** *Superseded by `unified-sidebar.md` (one tree with filter chips replaces the selector).*
+  Show one list under a fixed Agents and Servers selector. Start on Agents. Reset scroll on switches.
   Folding Servers in place would still leave it below every agent. Keep selection in the view instance.
-- **D2.** Keep the sort and tab naming menu on Agents. Move refresh to the Servers header. Show a muted nonzero server count.
+- **D2.** *Superseded by `unified-sidebar.md` (the Priority sort is gone; refresh moved to the header).*
+  Keep the sort and tab naming menu on Agents. Move refresh to the Servers header. Show a muted nonzero server count.
   Mark Agents with a Needs you dot while hidden if the current priority calculation finds a block.
 - **D3.** Rename Other to Unassigned. Start it folded with a count. Keep it after named spaces and remember its fold state across switches.
-- **D4.** Keep the agent icon rail and its expand control. Replace server cells with one fixed Servers icon with a tooltip.
+- **D4.** *Superseded by `unified-sidebar.md` (the rail shows one cell per space; no Servers shortcut).*
+  Keep the agent icon rail and its expand control. Replace server cells with one fixed Servers icon with a tooltip.
   Click it to expand straight to Servers. Publish agent order in either view.
 
 ## Implementation steps
