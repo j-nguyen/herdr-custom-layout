@@ -1,6 +1,6 @@
 # Plan: Desktop notifications that jump to the agent
 
-**Status:** Draft
+**Status:** Accepted
 **Date:** 2026-11-29
 **Scope:** Typical. A new toast mod `mods/desktop-toast` routes every notification; `agents-servers` posts server-stopped notices.
 

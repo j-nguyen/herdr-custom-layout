@@ -1,6 +1,6 @@
 import { div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { checking, exec, hc, run, appHome, home, terminals, spaces, panes, window } from "herdr";
+import { checking, exec, hc, run, appHome, home, terminals, spaces, panes, window, notify, focused } from "herdr";
 import { place } from "./spaces.js";
 import { slot, treeRow, carry, branch, tile, KIND_ICON } from "./ui.js";
 
@@ -10,6 +10,7 @@ const SCAN_MS = 4000;                 // ss + docker ps are cheap; servers come 
 const LOG_TAIL_LINES = "200";
 const LOG_LABEL = "herdr.ports.logs";
 const PEEK_WAIT_MS = 3000;
+const EXIT_MISSES = 2;                // scans in a row a server must be missing before it counts as stopped
 
 // "~/code/app", or "…/code/app" for a deep folder.
 function shortPath(p) {
@@ -61,6 +62,8 @@ export class Servers {
     this.folded = new Set(); // Compose projects folded in the list
     this.scanning = false;
     this.opening = new Set();
+    this.known = null;  // servers seen in earlier scans (watchExits)
+    this.missed = new Map();
     if (checking()) return;
     cx.timer.every(SCAN_MS, (cx) => this.scan(cx));
     this.scan(cx);
@@ -74,14 +77,81 @@ export class Servers {
         if (window()?.platform === "windows") throw new Error("Servers works on Linux and macOS");
         const r = await exec("python3", ["-I", `${appHome()}/mods/agents-servers/scan.py`], { timeout: 15000 });
         if (r.code !== 0) throw new Error(r.stderr.trim().split("\n").pop() || `scan exited ${r.code}`);
+        const prev = this.data;
         this.data = JSON.parse(r.stdout);
         this.error = null;
+        this.watchExits(prev, this.data);
       } catch (e) {
         this.error = String(e?.message ?? e);
       }
       this.scanning = false;
       cx.notify();
     });
+  }
+
+  // Tell the person when a server they had running goes away (D6). Called after every successful scan with
+  // the scan before it (null on the first, which only records what runs). A server counts as stopped after
+  // it is missing from EXIT_MISSES scans in a row, so a reload that restarts the process (new pid) passes.
+  watchExits(prevData, nextData) {
+    const now = new Map();
+    for (const p of nextData.ports ?? []) now.set(`port:${p.terminal}:${p.port}`, { port: p });
+    for (const s of nextData.compose ?? []) now.set(`svc:${s.project}/${s.service}`, { service: s });
+    if (!prevData || !this.known) {
+      this.known = now;
+      this.missed = new Map();
+      return;
+    }
+    for (const [key, item] of now) {
+      this.known.set(key, item);
+      this.missed.delete(key);
+    }
+    for (const [key, item] of [...this.known]) {
+      if (now.has(key)) continue;
+      // Without Docker's answer a Compose service isn't known to be gone, only unlisted.
+      if (item.service && nextData.docker_error) continue;
+      const n = (this.missed.get(key) ?? 0) + 1;
+      if (n < EXIT_MISSES) {
+        this.missed.set(key, n);
+        continue;
+      }
+      this.known.delete(key);
+      this.missed.delete(key);
+      this.notifyExit(item);
+    }
+  }
+
+  // One notice for a stopped server, unless the person is looking at its terminal or the terminal is gone.
+  notifyExit(item) {
+    this.snapshot();
+    const terminal = item.port ? item.port.terminal : item.service.project_terminal;
+    if (terminal && (terminal === focused()?.terminal || !this.terms.has(terminal))) return;
+    if (!terminal && !item.service) return;
+    if (item.port) {
+      const p = item.port;
+      const where = this.placeOf(terminal);
+      notify({
+        title: `Server stopped · :${p.port}`,
+        body: `${processLabel(p)} · ${where.name} / ${where.tab}`,
+        level: "warning",
+        action: { name: this.places.has(terminal) ? "pane.focus" : "terminal.peek", args: { terminal } },
+      });
+      return;
+    }
+    const s = item.service;
+    let body = s.project;
+    let action;
+    if (terminal) {
+      const where = this.placeOf(terminal);
+      body = `${s.project} · ${where.name} / ${where.tab}`;
+      action = { name: this.places.has(terminal) ? "pane.focus" : "terminal.peek", args: { terminal } };
+    } else {
+      const space = this.spaceList.find((sp) => s.workdir && place(sp, this.paneList) === s.workdir);
+      if (space) {
+        body = `${s.project} · ${space.name}`;
+        action = { name: "space.select", args: { id: space.id } };
+      }
+    }
+    notify({ title: `Compose service stopped · ${s.service}`, body, level: "warning", action });
   }
 
   // Read the host lists once per render: every host read copies the whole list into JS.
