@@ -1,8 +1,7 @@
-import { agents, spaces, run, shared } from "herdr";
+import { agents, spaces, terminals, run, shared } from "herdr";
 
-// Names each tab after what its agent is working on: the title the agent gives
-// its terminal (Claude Code sets one from the conversation's topic). A tab you
-// name yourself is left alone; renaming it to "" hands it back.
+// Names each tab from its agent's task label or terminal topic. Clearing a
+// manual name hands the tab back to automatic naming.
 
 const CHECK_MS = 3000;
 const MAX_LENGTH = 40;
@@ -10,6 +9,18 @@ const STORE = "autotitles";       // tab id -> the name we gave it
 export const AUTOTITLE_KEY = "agents.autotitle";
 
 export const autotitleOn = () => shared(AUTOTITLE_KEY) !== false;
+
+function shorten(text) {
+  const characters = [...text];
+  return characters.length > MAX_LENGTH ? `${characters.slice(0, MAX_LENGTH - 1).join("").trimEnd()}…` : text;
+}
+
+function taskTitle(terminal) {
+  const label = terminal?.labels?.["task.title"];
+  if (typeof label !== "string") return null;
+  const text = label.trim().replace(/\s+/g, " ");
+  return text ? shorten(text) : null;
+}
 
 // The agent's title as a tab name, or null when it says nothing about the work:
 // empty, a folder, user@host, or just the program's name.
@@ -20,12 +31,20 @@ function topic(a) {
   const prog = a.program;
   if ([prog?.name, prog?.key, a.app].some((n) => n && n.toLowerCase() === words)) return null;
   if (/^(claude|claude code|codex|opencode|gemini|amp|copilot|cursor agent)$/.test(words)) return null;
-  return raw.length > MAX_LENGTH ? `${raw.slice(0, MAX_LENGTH - 1).trimEnd()}…` : raw;
+  return shorten(raw);
 }
 
 export class AutoTitle {
   start(cx) {
-    try { this.given = JSON.parse(localStorage.getItem(STORE) ?? "{}"); } catch { this.given = {}; }
+    this.given = Object.create(null);
+    try {
+      const saved = JSON.parse(localStorage.getItem(STORE) ?? "{}");
+      if (saved && typeof saved === "object" && !Array.isArray(saved)) {
+        for (const [id, name] of Object.entries(saved)) {
+          if (typeof name === "string") this.given[id] = name;
+        }
+      }
+    } catch { /* storage may be unavailable */ }
     cx.timer.every(CHECK_MS, () => this.check());
     this.check();
   }
@@ -38,23 +57,26 @@ export class AutoTitle {
     if (!autotitleOn()) return;
     const tabs = new Map(spaces().flatMap((s) => s.tabs).map((tab) => [tab.id, tab]));
     let dirty = false;
-    for (const id of Object.keys(this.given)) {
-      if (!tabs.has(id)) { delete this.given[id]; dirty = true; }
+    // A tab can be absent while its machine loads. Revoke ownership only when
+    // a visible tab has a different manual name.
+    for (const [id, tab] of tabs) {
+      const ours = this.given[id];
+      if (ours !== undefined && tab.named && tab.name !== ours) {
+        delete this.given[id];
+        dirty = true;
+      }
     }
+    const byAddress = new Map(terminals().map(terminal => [terminal.address, terminal]));
     const done = new Set();
     for (const a of agents()) {          // pane order: a tab's first agent names it
       if (done.has(a.tab)) continue;
       done.add(a.tab);
       const tab = tabs.get(a.tab);
-      const name = tab && topic(a);
+      if (!tab || (tab.named && tab.name !== this.given[a.tab])) continue;
+      const name = taskTitle(byAddress.get(a.address)) ?? topic(a);
       if (!name || (tab.named && tab.name === name)) continue;
-      const ours = this.given[a.tab];
-      if (tab.named && tab.name !== ours) {
-        // Named by someone else: theirs to keep.
-        if (ours) { delete this.given[a.tab]; dirty = true; }
-        continue;
-      }
-      run("tab.rename", { id: a.tab, name });
+      try { run("tab.rename", { id: a.tab, name }); }
+      catch { continue; }
       this.given[a.tab] = name;
       dirty = true;
     }
