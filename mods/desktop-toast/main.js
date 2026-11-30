@@ -64,6 +64,13 @@ function away() {
   return (w?.platform === "macos" || w?.platform === "linux") && !(w.active && w.visible);
 }
 
+// Match the two alerts Herdr posts with an agent.focus action.
+function isAgentAlert(p) {
+  if (p.action?.name !== "agent.focus" || !p.action.args?.terminal) return false;
+  return (p.level === "info" && p.title?.endsWith(" finished"))
+    || (p.level === "error" && p.title?.endsWith(" needs you"));
+}
+
 // False when the desktop launcher is unavailable, so the in-app toast can show.
 async function sendDesktop(p) {
   const platform = window()?.platform;
@@ -88,8 +95,9 @@ export default class Toast extends View {
   init(_props, cx) {
     // While the desktop notice is on its way the toast draws nothing; it closes when exec returns.
     this.sending = false;
-    if (checking() || !away()) return;
+    if (checking()) return;
     const p = props() ?? {};
+    if (!isAgentAlert(p) || !away()) return;
     this.sending = true;
     cx.spawn(async (cx) => {
       const sent = await sendDesktop(p).catch(() => false);
