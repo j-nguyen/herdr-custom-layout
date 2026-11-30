@@ -9,7 +9,8 @@ const serversIn = (s) => s.ports.length + s.projects.reduce((n, g) => n + g.serv
 //   { w, i, g, worktrees: [{ w, i, g, main, agents, servers }] | null, agents, servers }
 // A repo's agents and servers hang off the worktree whose space they belong to; a space that isn't
 // a repo has no worktree rows, so its groups hang off the node. `tree.stray`: agents of no known space.
-export function buildTree(ordered, agents, placed) {
+// `jobs`: removal jobs by id (shared("worktrees.removing")), or a list. See attachRemovals.
+export function buildTree(ordered, agents, placed, jobs) {
   const nodes = [];
   for (const r of ordered) {
     const last = nodes.at(-1);
@@ -35,7 +36,37 @@ export function buildTree(ordered, agents, placed) {
     return { ...node, worktrees, agents: [], servers: noServers() };
   });
   tree.stray = agents.filter((a) => !known.has(a.space));
+  attachRemovals(tree, jobs);
   return tree;
+}
+
+// A removal job (removal.mjs) goes where its space is drawn: on its worktree (`wt.removal`), on the
+// node of a single checkout or a space that isn't a repo (`node.removal`). Once the space is gone it
+// is a ghost on its repo's node (`node.removing`), else `tree.removing`, above the tree.
+function attachRemovals(tree, jobs) {
+  tree.removing = [];
+  for (const job of Array.isArray(jobs) ? jobs : Object.values(jobs ?? {})) {
+    let placed = false;
+    for (const node of tree) {
+      if (node.worktrees) {
+        const wt = node.worktrees.find((x) => x.w.id === job.space);
+        if (!wt) continue;
+        if (node.worktrees.length === 1) node.removal = job;
+        else wt.removal = job;
+        placed = true;
+        break;
+      }
+      if (node.w.id === job.space) {
+        node.removal = job;
+        placed = true;
+        break;
+      }
+    }
+    if (placed) continue;
+    const home = tree.find((node) => node.g?.repo === job.repo || node.worktrees?.some((x) => x.g?.repo === job.repo));
+    if (home) (home.removing ??= []).push(job);
+    else tree.removing.push(job);
+  }
 }
 
 // The tree for a chip (D4): "all" is as it is; the others drop what they hide, then the worktrees
@@ -43,12 +74,15 @@ export function buildTree(ordered, agents, placed) {
 export const showsServers = (filter) => filter === "all" || filter === "servers";
 export function filterTree(tree, filter) {
   if (filter === "all") return tree;
+  // A removal's row stays under every chip: it says what is happening to a worktree.
+  const removing = (x) => Boolean(x.removal) || (x.removing?.length ?? 0) > 0;
   if (filter === "prs") {
     const rows = tree.flatMap(node => {
-      const worktrees = node.worktrees?.filter(row => row.pr?.number);
-      return worktrees?.length ? [{ ...node, worktrees }] : [];
+      const worktrees = node.worktrees?.filter(row => row.pr?.number || row.removal);
+      return worktrees?.length || removing(node) ? [{ ...node, worktrees }] : [];
     });
     rows.stray = [];
+    rows.removing = tree.removing ?? [];
     return rows;
   }
   const keep = (x) => {
@@ -56,17 +90,18 @@ export function filterTree(tree, filter) {
     const servers = filter === "servers" ? x.servers : noServers();
     return { ...x, agents, servers };
   };
-  const filled = (x) => x.agents.length > 0 || serversIn(x.servers) > 0;
+  const filled = (x) => x.agents.length > 0 || serversIn(x.servers) > 0 || Boolean(x.removal);
   const out = [];
   for (const node of tree) {
     if (node.worktrees) {
       const worktrees = node.worktrees.map(keep).filter(filled);
-      if (worktrees.length) out.push({ ...node, worktrees });
+      if (worktrees.length || removing(node)) out.push({ ...node, worktrees });
     } else {
       const kept = keep(node);
-      if (filled(kept)) out.push(kept);
+      if (filled(kept) || removing(kept)) out.push(kept);
     }
   }
+  out.removing = tree.removing ?? [];
   out.stray = filter === "servers" ? [] : filter === "needs" ? tree.stray.filter((a) => a.blocked) : tree.stray;
   return out;
 }

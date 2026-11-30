@@ -321,7 +321,8 @@ export class SpaceGit {
 
   menu(w) {
     // A popup is as tall as its items; height is only the most.
-    openOverlay({ mod: "menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: w.id } } });
+    // menu-worktree: the shipped menu, with Remove worktree handed to this mod's background removal.
+    openOverlay({ mod: "menu-worktree", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: w.id } } });
   }
 
   orderingDue(now) {

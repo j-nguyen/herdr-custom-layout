@@ -9,6 +9,7 @@ import { AutoTitle, AUTOTITLE_KEY, autotitleOn } from "./autotitle.js";
 import { SpaceGit, badge, gitTail } from "./spaces.js";
 import { buildTree, filterTree, agentOrder, summary, showsServers } from "./tree.js";
 import { Jump } from "./jump.js";
+import { Removals, RemoveDialog, removalTail, waiting } from "./removal.js";
 import { slot, treeRow, branch, carry, tile, agentTile, pullRequestPill } from "./ui.js";
 import { commandSpace, createBackgroundReader, noticeFor, PullRequestPoll, statusFor } from "./pr.mjs";
 
@@ -94,6 +95,11 @@ const chevron = (t, open) => svg(`mods/workspace-chrome/chevron-${open ? "down" 
 export default class Agents extends View {
   init(_props, cx) {
     if (props()?.moreMenu) return;
+    // The confirm dialog of Remove worktree: it only queues the job, this sidebar's other copy runs it.
+    if (props()?.removeWorktree) {
+      this.dialog = new RemoveDialog(cx);
+      return;
+    }
     if (props()?.jump) {
       this.jump = new Jump(cx);
       return;
@@ -114,6 +120,7 @@ export default class Agents extends View {
     cx.timer.every(30000, (cx) => cx.notify());
     this.sp = new SpaceGit();
     this.sp.init(cx);
+    this.removals = new Removals();
     this.servers = new Servers();
     this.servers.start(cx);
     this.autotitle = new AutoTitle();
@@ -438,8 +445,19 @@ export default class Agents extends View {
   render(cx) {
     const t = theme();
     if (props()?.moreMenu) return this.moreMenu(t);
+    if (this.dialog) return this.dialog.render(cx);
     if (this.jump) return this.jump.render(t, cx);
     const collapsed = narrow();
+    // Worktree removals (shared jobs): start the ones nobody runs, from here and not from a timer.
+    if (!checking()) this.removals.ensure(cx);
+    const jobs = this.removals.jobs();
+    // Jobs whose row is on screen in this render: the others get a notice when they fail (D8).
+    const drawn = new Set();
+    const running = (job) => Boolean(job) && !waiting(job);
+    const tail = (job) => {
+      drawn.add(job.id);
+      return removalTail(t, job, this.removals);
+    };
     let list = agents();
     this.listed = new Map(list.map((a) => [a.address, a.status]));
     const all = terminals();
@@ -463,7 +481,7 @@ export default class Agents extends View {
     const placed = this.servers.placed();
     const background = shared("pr.status") ?? {}, currentPR = shared("pr.focused");
     const ordered = this.sp.ordered().map(row => ({ ...row, pr: statusFor(row, background, currentPR) }));
-    const nodes = buildTree(ordered, entries.filter((e) => !e.pinned), placed);
+    const nodes = buildTree(ordered, entries.filter((e) => !e.pinned), placed, jobs);
     setAgentOrder(agentOrder(pinned, nodes));
     const kept = this.sp.colors(spaces());
     if (kept) setShared("space.colors", kept);
@@ -595,6 +613,7 @@ export default class Agents extends View {
       const on = wt.w.active;
       return treeRow(t, marks, ROW, slot(marks, ROW).id(`wt-${wt.w.id}`)
         .cursor_pointer()
+        .when(running(wt.removal), (el) => el.opacity(0.55))
         .when(on, (el) => el.bg(t.selected))
         .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
         .tooltip(wt.w.name)
@@ -603,11 +622,21 @@ export default class Agents extends View {
         .child(h_flex().flex_1().min_w(0).gap(8).items_center()
           .child(tile(t, wt.main ? "git-commit" : "git-branch", on ? t.foreground : t.muted))
           .child(div().min_w(0).truncate().text_size(12).text_color(t.foreground).child(wt.g.branch)))
-        .child(h_flex().flex_none().gap(5).text_size(11.5)
+        .when(!wt.removal, (el) => el.child(h_flex().flex_none().gap(5).text_size(11.5)
           .when(wt.g.ahead > 0, (el) => el.child(div().text_color(t.ansi2).child(`↑${wt.g.ahead}`)))
-          .when(wt.g.behind > 0, (el) => el.child(div().text_color(t.ansi1).child(`↓${wt.g.behind}`))))
-        .when(Boolean(wt.pr?.number), el => el.child(pullRequestPill(t, wt.w.id, wt.pr, cx => this.openPullRequest(wt, cx)))));
+          .when(wt.g.behind > 0, (el) => el.child(div().text_color(t.ansi1).child(`↓${wt.g.behind}`)))))
+        .when(!wt.removal && Boolean(wt.pr?.number), el => el.child(pullRequestPill(t, wt.w.id, wt.pr, cx => this.openPullRequest(wt, cx))))
+        .when(Boolean(wt.removal), (el) => el.child(tail(wt.removal))));
     };
+
+    // A removal whose space is gone (a ghost under its repo), or whose repo isn't on screen (above the tree).
+    const ghostRow = (job, marks) => treeRow(t, marks, ROW, slot(marks, ROW).id(`rm-${job.id}`)
+      .when(running(job), (el) => el.opacity(0.55))
+      .tooltip(job.top)
+      .child(h_flex().flex_1().min_w(0).gap(8).items_center()
+        .child(tile(t, "git-branch", t.muted))
+        .child(div().min_w(0).truncate().text_size(12).text_color(t.foreground).child(job.branch || job.name)))
+      .child(tail(job)));
 
     // The counts of a folded space: what needs you, then agents and servers.
     const counted = (sum) => h_flex().flex_none().gap(8).items_center().text_size(11).text_color(t.dim)
@@ -620,18 +649,22 @@ export default class Agents extends View {
     const spaceRow = (node, open, sum, on) => {
       const w = node.w;
       const key = `space:${w.id}`;
+      // A single checkout (or a space that isn't a repo) carries its removal on the space row.
+      const removal = open ? node.removal : null;
       const row = h_flex().id(`space-${w.id}`).px(8).h(SPACE_ROW).flex_none().gap(8).items_center().rounded(8)
+        .when(running(removal), (el) => el.opacity(0.55))
         .when(on, (el) => el.bg(t.selected))
         .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
         .child(badge(w, t))
         .child(div().flex_initial().min_w(48).truncate().font_semibold().text_color(t.foreground).child(w.name))
         .child(!open ? h_flex().flex_1().min_w(0).justify_end().child(counted(sum))
+          : removal ? h_flex().flex_1().min_w(0).justify_end().child(tail(removal))
           // The checkout rows below say the branch; the space row keeps only ahead/behind.
           : node.worktrees && !single(node) ? h_flex().flex_1().min_w(0).gap(5).justify_end().text_size(11.5)
             .when(node.g.ahead > 0, (el) => el.child(div().text_color(t.ansi2).child(`↑${node.g.ahead}`)))
             .when(node.g.behind > 0, (el) => el.child(div().text_color(t.ansi1).child(`↓${node.g.behind}`)))
           : node.g ? gitTail(node.g, null, w.name, t) : div().flex_1())
-        .when(single(node) && Boolean(node.pr?.number), el => el.child(pullRequestPill(t, w.id, node.pr, cx => this.openPullRequest(node, cx))))
+        .when(single(node) && !removal && Boolean(node.pr?.number), el => el.child(pullRequestPill(t, w.id, node.pr, cx => this.openPullRequest(node, cx))))
         // Folding is not a click on the row: the press stays off it.
         .child(div().id(`fold-${key}`).flex_none().p(3).rounded(4).hover((s) => s.bg(t.hover))
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
@@ -676,16 +709,22 @@ export default class Agents extends View {
       const flat = !node.worktrees || single(node);
       push(spaceRow(node, open, sum, flat || !open ? anyActive : false), (flat || !open) && anyActive);
       if (!open) return { items, active };
+      // Removals whose space is gone stay under their repo as rows of their own, after its worktrees.
+      const ghosts = node.removing ?? [];
       if (single(node)) {
         groups(node.worktrees[0], [], push);
       } else if (node.worktrees) {
+        const n = node.worktrees.length + ghosts.length;
         node.worktrees.forEach((wt, wi) => {
-          push(worktreeRow(wt, branch([], wi, node.worktrees.length)), wt.w.active);
-          groups(wt, carry([], wi, node.worktrees.length), push);
+          push(worktreeRow(wt, branch([], wi, n)), wt.w.active);
+          groups(wt, carry([], wi, n), push);
         });
+        ghosts.forEach((job, gi) => push(ghostRow(job, branch([], node.worktrees.length + gi, n)), false));
+        return { items, active };
       } else {
         groups(node, [], push);
       }
+      ghosts.forEach((job, gi) => push(ghostRow(job, branch([], gi, ghosts.length)), false));
       return { items, active };
     };
 
@@ -693,6 +732,8 @@ export default class Agents extends View {
     const lead = [];
     const note = this.servers.note();
     if (note && showsServers(filter)) lead.push(div().px(8).pb(4).flex_none().text_size(11).text_color(t.blocked).truncate().tooltip(note).child(note));
+    // Removals with no repo on screen to hang under.
+    if (!collapsed) for (const job of view.removing ?? []) lead.push(ghostRow(job, []));
     const shownPins = collapsed || filter === "servers" || filter === "prs" ? [] : filter === "needs" ? pinned.filter((e) => e.blocked) : pinned;
     if (shownPins.length) {
       const open = !this.folded.has("pinned");
@@ -754,6 +795,8 @@ export default class Agents extends View {
       this.revealedAt = activeAt;
       if (activeAt >= 0) this.scroll.scroll_to_item(activeAt);
     }
+
+    if (!checking()) this.removals.notices(jobs, drawn, cx);
 
     const root = v_flex().size_full().min_h(0).bg(t.chrome).border_t(1).border_color(t.border).text_size(13);
     if (!collapsed) root.child(this.header(t)).child(this.chips(t, counts));

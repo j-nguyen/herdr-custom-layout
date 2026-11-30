@@ -13,6 +13,7 @@ This custom layout for the Herdr desktop app shows your pull requests, the serve
 - **Tabs named after their agents.** The first agent in a tab can publish a task title such as `Fix login redirect`. The tab follows that label or falls back to the agent's terminal topic. A tab you name yourself keeps your name. See [Automatic task titles](#automatic-task-titles) for publishing and recovery.
 - **A better file viewer.** Files browses from the git root, with search above the tree and a read-only preview that keeps your place when you return. The preview opens files in your preferred editor at the selected line. See [Files panel](#files-panel) for the layout and shortcuts.
 - **Open files in your editor.** In a preview, **Open in <editor>** opens the file at the line you clicked in the last editor you used. ▾ opens the same menu as right-clicking a file or folder. Review comments in Pull Requests use that menu to open the commented line. The editor opens the file in its project's window. Local editor actions are available on macOS and Linux.
+- **Worktree removal in the background.** Right-click a worktree and choose **Remove worktree**. One confirm, the dialog closes at once, and the worktree's row shows what is happening (`checking`, `closing terminals`, `removing`, `cleaning up`) while it goes. Several can run at once. A failure shows its first line on the row with **Retry** and **×**; the full error and the leftover folder are in its tooltip. The dialog warns about uncommitted changes and unpushed submodule commits. Ones that appear after you confirm stop the removal before anything closes and ask on its row (**Remove anyway** / **Cancel**). Needs the `menu-worktree` mod (see Install).
 - **Pull Requests.** Open a worktree's pull request from the top bar or its sidebar badge. See checks, latest reviews, and open comments, then send a failing log or a review comment to an agent in that worktree. See [Pull Requests panel](#pull-requests-panel).
 - **Desktop notifications for agents.** When Herdr loses focus, macOS and Linux can show a desktop notification when an agent finishes or needs your input. Click it to go to the agent. macOS also brings Herdr to the front. PR updates, stopped dev servers, and other notices appear in Herdr. Agent alerts also appear in Herdr when it is focused or a desktop notifier is unavailable.
 - **Server stopped notices.** A server or Compose service that disappears from two scans in a row (about 8 seconds) posts a notification, unless you are looking at its terminal. A restart that brings it back within that time is not reported.
@@ -33,11 +34,13 @@ ln -s ~/herdr-custom-layout/mods/pull-request ~/.config/herdr-app/mods/pull-requ
 ln -s ~/herdr-custom-layout/mods/tabs-pr ~/.config/herdr-app/mods/tabs-pr
 ln -s ~/herdr-custom-layout/mods/open-with ~/.config/herdr-app/mods/open-with
 ln -s ~/herdr-custom-layout/mods/desktop-toast ~/.config/herdr-app/mods/desktop-toast
+ln -s ~/herdr-custom-layout/mods/menu-worktree ~/.config/herdr-app/mods/menu-worktree
 cp ~/herdr-custom-layout/layouts/main-custom.json ~/.config/herdr-app/layouts/
 herdr-app check ~/.config/herdr-app/mods/agents-servers
 herdr-app check ~/.config/herdr-app/mods/status-usage
 herdr-app check ~/.config/herdr-app/mods/files-open
 herdr-app check ~/.config/herdr-app/mods/pull-request
+herdr-app check ~/.config/herdr-app/mods/menu-worktree
 herdr-app check ~/.config/herdr-app/mods/tabs-pr
 herdr-app check ~/.config/herdr-app/mods/open-with
 herdr-app check ~/.config/herdr-app/mods/desktop-toast
