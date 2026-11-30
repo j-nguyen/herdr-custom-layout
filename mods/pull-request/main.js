@@ -6,9 +6,10 @@ import { draw, drawPicker, drawPromptPreview, splitSend, words } from "./ui.js";
 import { chooseAgent, idle, mergeAction, safePath, sendArgs, taskFor, webUrl, worktreeAgents } from "./actions.mjs";
 import { authStatus, createHosts, createReviewReader, loginCommand } from "./hosts.mjs";
 import { BUILTIN, MAX_SEND, TEMPLATE_IDS, createPromptStore, repoHash } from "./prompts.mjs";
-import { createIntegrationsStore, defaultIntegrations, detectRepo, repoKeyOf, settingsFor, statusNames } from "./integrations.mjs";
-import { POLL as BOARD_POLL, createLinksStore, linkBranch, linkCandidates, loadBoard, markMoved, shareable, writeBacks } from "./board.mjs";
+import { API_TRACKERS, createIntegrationsStore, defaultIntegrations, detectRepo, repoKeyOf, setConnection, settingsFor, statusNames, validJiraProject, validJiraType, validLinearId } from "./integrations.mjs";
+import { POLL as BOARD_POLL, createLinksStore, linkBranch, linkCandidates, linksFor, loadBoard, pendingWritebacks, shareable, updateLinkedTicket, writeBacks } from "./board.mjs";
 import { createSources, keyOk } from "./sources.mjs";
+import { createTrackerHttp } from "./source-http.mjs";
 import { drawSettings } from "./settings.js";
 import { drawBoard } from "./board.js";
 import { drawStart } from "./start.js";
@@ -24,6 +25,15 @@ export const dataDir = () => `${appHome()}/data/pull-request-integrations`;
 const TEMPLATE_REFRESH = 30000;
 const HOST_URLS = { github: "github.com", gitlab: "gitlab.com" };
 const POLL_FALLBACK = 60000;
+const ticketSources = () => createSources({ exec, read: path => readTextFile(path), write: writeTextFile,
+  trackerHttp: createTrackerHttp({ exec, appHome }) });
+const credentialsOf = c => JSON.stringify([c?.kind, c?.host, c?.edition, c?.credentialPath]);
+const selectionOf = c => JSON.stringify([c?.teamId, c?.projectId, c?.projectKey, c?.issueTypeId]);
+const sameTracker = (a, b) => Boolean(b) && credentialsOf(a) === credentialsOf(b) && selectionOf(a) === selectionOf(b);
+const TRACKER_SELECTIONS = { teamId: validLinearId, projectId: validLinearId, projectKey: validJiraProject, issueTypeId: validJiraType };
+const WRITEBACK_ACTIVE = "tickets.writeback.active";
+// A Linear move can do up to twelve 20-second helper calls. An interrupted view's reservation expires.
+const WRITEBACK_WINDOW = 300000;
 
 export function location() {
   const f = focused(), space = spaces().find(s => s.id === f?.space) ?? spaces().find(s => s.active);
@@ -139,7 +149,9 @@ export default class PullRequest extends View {
     if (rev === this.ownRev) return;
     cx.spawn(async cx => {
       try {
+        const before = this.config;
         this.config = await this.integrations.load();
+        this.refreshConnectionState(before);
         this.releaseFields?.();
         this.materialize();
       } catch { /* Keep what we have. */ }
@@ -156,6 +168,9 @@ export default class PullRequest extends View {
     this.section = props()?.section ?? "connections";
     this.fields = new Map();
     this.auth = new Map();
+    this.discovery = new Map();
+    this.trackerPending = new Map();
+    this.sourceFor = ticketSources();
     this.pendingEdits = [];
     this.settingsNote = null;
     const id = TEMPLATE_IDS.includes(props()?.template) ? props().template : "fix";
@@ -174,6 +189,27 @@ export default class PullRequest extends View {
     this.fieldsDirty = true;
   }
 
+  refreshConnectionState(before) {
+    if (!this.auth) return;
+    for (const c of before.connections) {
+      const current = this.config.connections.find(item => item.id === c.id);
+      const newCredentials = credentialsOf(c) !== credentialsOf(current);
+      if (newCredentials || !sameTracker(c, current)) {
+        this.discovery.delete(c.id);
+        this.trackerPending.delete(c.id);
+        if (newCredentials || this.auth.get(c.id)?.state === "checking") this.auth.delete(c.id);
+      }
+      for (const key of this.fields.keys()) {
+        if (!key.startsWith(`${c.id}.`)) continue;
+        if (!current || (c.edition !== current.edition && key.endsWith(".credentialPath")) ||
+          (!sameTracker(c, current) && key.startsWith(`${c.id}.select.`))) {
+          this.fields.get(key).release?.();
+          this.fields.delete(key);
+        }
+      }
+    }
+  }
+
   // A text box keeps its own state. `apply(data, text)` returns the new settings (or `data` itself for no change).
   // While drawing it only hands out a box that exists; a missing one is made soon after by `materialize()`.
   field(id, value, apply, placeholder) {
@@ -185,6 +221,7 @@ export default class PullRequest extends View {
       state.on("change", (_event, cx) => {
         const text = state.value();
         if (apply(this.config, text) !== this.config) this.edit(cx, data => apply(data, text));
+        else cx.notify();
       });
     }
     return state;
@@ -192,11 +229,9 @@ export default class PullRequest extends View {
 
   // Settings save themselves: the change shows at once, and the file is written 300 ms after the last change.
   edit(cx, change) {
-    const before = this.config.connections.map(c => c.id);
+    const before = this.config;
     this.config = change(this.config);
-    for (const id of before.filter(id => !this.config.connections.some(c => c.id === id))) {
-      for (const key of [...this.fields.keys()].filter(key => key.startsWith(`${id}.`))) { this.fields.get(key).release?.(); this.fields.delete(key); }
-    }
+    this.refreshConnectionState(before);
     this.pendingEdits.push(change);
     this.settingsNote = "Saving…";
     this.saveTimer?.cancel?.();
@@ -300,9 +335,64 @@ export default class PullRequest extends View {
   }
 
   checkAuth(connection, cx) {
-    this.auth.set(connection.id, { state: "checking", message: "Checking…" });
+    const id = connection.id;
+    if (this.trackerPending.has(id)) return;
+    const pending = {};
+    this.trackerPending.set(id, pending);
+    this.auth.set(id, { state: "checking", message: "Checking…" });
     cx.spawn(async cx => {
-      this.auth.set(connection.id, await authStatus(exec, connection.kind, connection.host, { cwd: this.repoNow?.folder, on: null }));
+      const current = () => this.trackerPending.get(id) === pending && sameTracker(connection, this.config.connections.find(c => c.id === id));
+      try {
+        if (API_TRACKERS.includes(connection.kind)) {
+          const source = this.sourceFor(connection);
+          const viewer = await source.checkAuth();
+          if (!current()) return;
+          const metadata = await source.metadata();
+          if (!current()) return;
+          this.discovery.set(id, metadata);
+          this.auth.set(id, { state: "ok", message: viewer.name ? `Signed in as ${cleanText(viewer.name).slice(0, 80)}` : "Signed in", siteUrl: viewer.siteUrl });
+          this.materialize();
+        } else {
+          const status = await authStatus(exec, connection.kind, connection.host, { cwd: this.repoNow?.folder, on: null });
+          if (current()) this.auth.set(id, status);
+        }
+      } catch (error) {
+        if (current()) this.auth.set(id, { state: "error", message: error.message });
+      } finally {
+        if (this.trackerPending.get(id) === pending) this.trackerPending.delete(id);
+      }
+      cx.notify();
+    });
+    cx.notify();
+  }
+
+  chooseTrackerValue(connection, name, input, cx) {
+    const id = connection.id, value = input.trim();
+    if (this.trackerPending.has(id) || !sameTracker(connection, this.config.connections.find(c => c.id === id))) return;
+    if (!(name === "projectId" && !value) && !TRACKER_SELECTIONS[name]?.(value)) {
+      this.settingsNote = "Enter a valid team ID, project key or ID, or issue type ID.";
+      cx.notify();
+      return;
+    }
+    const patch = data => setConnection(data, id, { [name]: value || undefined });
+    const candidate = patch(this.config).connections.find(c => c.id === id);
+    const pending = {};
+    this.trackerPending.set(id, pending);
+    this.settingsNote = "Checking selection…";
+    cx.spawn(async cx => {
+      const current = () => this.trackerPending.get(id) === pending && sameTracker(connection, this.config.connections.find(c => c.id === id));
+      try {
+        const source = this.sourceFor(candidate);
+        const metadata = await source.metadata();
+        if (!current()) return;
+        this.edit(cx, data => sameTracker(connection, data.connections.find(c => c.id === id)) ? patch(data) : data);
+        this.discovery.set(id, metadata);
+        this.materialize();
+      } catch (error) {
+        if (current()) this.settingsNote = error.message;
+      } finally {
+        if (this.trackerPending.get(id) === pending) this.trackerPending.delete(id);
+      }
       cx.notify();
     });
     cx.notify();
@@ -337,12 +427,14 @@ export default class PullRequest extends View {
 
   // ---- Tickets board tab (view: "board") ----
   initBoard(cx) {
-    this.sourceFor = createSources({ exec, read: path => readTextFile(path), write: writeTextFile });
+    this.sourceFor = ticketSources();
     this.links = createLinksStore({ dir: dataDir(), read: path => readTextFile(path), write: writeTextFile });
     this.board = null;
     this.boardDue = 0;
     this.boardDelay = 0;
-    this.moving = new Set();
+    this.updatePending = new Set();
+    this.creatingFrom = new Set();
+    this.creatingTicket = false;
     this.creating = false;
     if (checking()) return;
     this.refreshSeen = shared("tickets.refresh") ?? 0;
@@ -373,14 +465,15 @@ export default class PullRequest extends View {
         const links = await this.links.load();
         const board = await loadBoard({ exec, sourceFor: this.sourceFor, hosts: this.hosts, config: this.config, links, ctx: { cwd: loc.cwd, on: loc.on } });
         const limited = board.errors?.some(error => /rate limit|\b429\b/i.test(error.message));
-        this.boardDelay = limited ? backoff(this.boardDelay) : 0;
+        const previousDelay = this.boardDelay;
+        this.boardDelay = limited ? backoff(previousDelay) : 0;
         this.boardDue = Date.now() + (limited ? this.boardDelay : BOARD_POLL);
         this.board = board;
         this.boardCheckedAt = Date.now();
         this.boardNote = null;
         if (board.kind === "ok") {
           setShared("tickets.data", { ...(shared("tickets.data") ?? {}), [board.repoKey]: { at: Date.now(), entries: shareable(board.columns) } });
-          await this.writeBack(board, links, loc);
+          await this.writeBack(board, links, loc, previousDelay);
         }
       } catch (error) {
         this.boardNote = String(error.message ?? error);
@@ -390,25 +483,82 @@ export default class PullRequest extends View {
     });
   }
 
-  // F3: when a ticket's branch gets an open PR, move the ticket once. A move that worked is remembered in ticket-links.json.
-  async writeBack(board, links, loc) {
-    for (const item of writeBacks(board.columns, this.config.statusMap, links[board.repoKey] ?? {})) {
-      const id = `${board.repoKey}:${item.conn}:${item.key}:${item.column}`;
-      if (this.moving.has(id)) continue;
-      this.moving.add(id);
-      try {
+  // F3: an uncertain update keeps its original target and is checked without issuing another move.
+  async writeBack(board, links, loc, previousDelay = 0) {
+    const existing = linksFor(links, board.repoKey);
+    const review = pendingWritebacks(existing);
+    board.updates = review;
+    for (const [mode, items] of [["check", review], ["automatic", writeBacks(board.columns, this.config.statusMap, existing)]]) {
+      for (const item of items) {
         const connection = this.config.connections.find(c => c.id === item.conn);
-        await this.sourceFor(connection, { cwd: board.folder, on: loc.on }).move(item.key, item.status);
-        await this.links.change(all => ({ ...all, [board.repoKey]: markMoved(all[board.repoKey] ?? {}, item) }));
-      } catch (error) {
-        this.moving.delete(id);
-        this.boardNote = `Could not update ${item.key}: ${error.message ?? error}`;
+        if (!connection || board.errors?.some(error => error.name === connection.name && /rate limit|\b429\b/i.test(error.message))) continue;
+        const source = this.sourceFor(connection, { cwd: board.folder, on: loc.on });
+        try { await this.applyWriteback(board.repoKey, item, source, mode); }
+        catch (error) {
+          this.boardNote = `Could not ${mode === "check" ? "check" : "update"} ${item.key}: ${error.message ?? error}`;
+          if (error.kind === "rate") {
+            this.boardDelay = this.boardDelay || backoff(previousDelay);
+            this.boardDue = Math.max(this.boardDue, Date.now() + this.boardDelay);
+            break;
+          }
+        }
+      }
+    }
+    board.updates = pendingWritebacks(linksFor(await this.links.load(), board.repoKey));
+  }
+
+  async applyWriteback(repoKey, item, source, mode) {
+    const key = JSON.stringify([repoKey, item.branch]), now = Date.now();
+    const active = Object.fromEntries(Object.entries(shared(WRITEBACK_ACTIVE) ?? {}).filter(([, entry]) => entry.until > now));
+    if (active[key]) return "unchanged";
+    const attempt = `${now.toString(36)}-${Math.random().toString(36).slice(2)}`;
+    setShared(WRITEBACK_ACTIVE, { ...active, [key]: { attempt, until: now + WRITEBACK_WINDOW } });
+    try { return await updateLinkedTicket({ store: this.links, repoKey, item, source, mode, attempt }); }
+    finally {
+      const current = shared(WRITEBACK_ACTIVE) ?? {};
+      if (current[key]?.attempt === attempt) {
+        delete current[key];
+        setShared(WRITEBACK_ACTIVE, current);
       }
     }
   }
 
+  reviewWriteback(item, retry, cx) {
+    const board = this.board;
+    if (board?.kind !== "ok" || this.boardLoading || this.updatePending.has(item.branch)) return;
+    const connection = this.config.connections.find(c => c.id === item.conn);
+    const loc = location();
+    if (!connection) {
+      this.boardNote = `The tracker connection for ${item.key} is unavailable.`;
+      cx.notify();
+      return;
+    }
+    this.updatePending.add(item.branch);
+    cx.spawn(async cx => {
+      try {
+        const source = this.sourceFor(connection, { cwd: board.folder, on: loc.on });
+        const result = await this.applyWriteback(board.repoKey, item, source, retry ? "retry" : "check");
+        this.boardNote = result === "needs-review" ? `${item.key} has not reached ${item.status}.`
+          : result === "unchanged" ? `No update was sent for ${item.key}.` : `${item.key} is up to date.`;
+      } catch (error) {
+        this.boardNote = `Could not ${retry ? "update" : "check"} ${item.key}: ${error.message ?? error}`;
+      } finally {
+        this.updatePending.delete(item.branch);
+        try { board.updates = pendingWritebacks(linksFor(await this.links.load(), board.repoKey)); }
+        catch { /* Keep the last observed claims. */ }
+        cx.notify();
+      }
+    });
+    cx.notify();
+  }
+
   trackerUrl(connection) {
     if (connection.kind === "command") return webUrl(connection.urlTemplate?.replaceAll("{key}", ""));
+    if (connection.kind === "linear") return "https://linear.app";
+    if (connection.kind === "jira") {
+      const url = Object.values(this.board?.columns ?? {}).flat().find(entry => entry.conn === connection.id && entry.ticket?.url)?.ticket.url;
+      return webUrl(url?.replace(/\/browse\/[^/]+$/, ""));
+    }
     return HOST_URLS[connection.kind] ? webUrl(`https://${connection.host || HOST_URLS[connection.kind]}`) : null;
   }
 
@@ -480,21 +630,27 @@ export default class PullRequest extends View {
   // Makes a ticket from the PR's title, then links the branch to it.
   createFromPr(entry, cx) {
     const board = this.board;
-    if (!entry.pr || board?.kind !== "ok") return;
+    if (!entry.pr || board?.kind !== "ok" || this.creatingFrom.has(entry.branch)) return;
     const loc = location();
     const connection = board.trackers.find(c => this.sourceFor(c, { cwd: board.folder, on: loc.on })?.caps.create);
     if (!connection) return;
     const source = this.sourceFor(connection, { cwd: board.folder, on: loc.on });
+    this.creatingFrom.add(entry.branch);
     cx.spawn(async cx => {
       try {
+        if (linksFor(await this.links.load(), board.repoKey)[entry.branch]?.writeback) {
+          this.boardNote = "Resolve the pending tracker update before creating a linked ticket.";
+          return;
+        }
         const made = await source.create({ title: entry.pr.title ?? entry.branch, body: `Created from ${entry.pr.url ?? `branch ${entry.branch}`}` });
         const key = made?.key ?? /\/(\d+)\/?$/.exec(made?.url ?? "")?.[1];
         if (key) await this.links.change(all => ({ ...all, [board.repoKey]: linkBranch(all[board.repoKey] ?? {}, entry.branch, connection.id, String(key)) }));
         this.boardNote = key ? null : "The ticket was created, but its key is unknown. Link the branch from the list.";
         this.loadBoardNow(cx, true);
       } catch (error) { this.boardNote = `Could not create the ticket: ${error.message ?? error}`; }
-      cx.notify();
+      finally { this.creatingFrom.delete(entry.branch); cx.notify(); }
     });
+    cx.notify();
   }
 
   newTicketField() {
@@ -514,10 +670,11 @@ export default class PullRequest extends View {
   createTicket(cx) {
     const title = this.newField?.value().trim();
     const board = this.board;
-    if (!title || board?.kind !== "ok") return;
+    if (!title || board?.kind !== "ok" || this.creatingTicket) return;
     const loc = location();
     const source = board.trackers.map(c => this.sourceFor(c, { cwd: board.folder, on: loc.on })).find(s => s?.caps.create);
     if (!source) return;
+    this.creatingTicket = true;
     cx.spawn(async cx => {
       try {
         await source.create({ title, body: "" });
@@ -526,8 +683,9 @@ export default class PullRequest extends View {
         this.boardNote = null;
         this.loadBoardNow(cx, true);
       } catch (error) { this.boardNote = `Could not create the ticket: ${error.message ?? error}`; }
-      cx.notify();
+      finally { this.creatingTicket = false; cx.notify(); }
     });
+    cx.notify();
   }
 
   sync(cx, force = false) {
@@ -1036,9 +1194,20 @@ export default class PullRequest extends View {
     const notes = [];
     if (extras.moveDone) {
       const { conn, key } = this.ticketItem.selected;
+      const branch = this.ticketItem.selected.branch ?? data.branch ?? data.pr?.branch;
       const connection = this.config.connections.find(c => c.id === conn);
       const status = statusNames(this.config.statusMap[conn]?.onMerge)[0] ?? "done";
-      try { await this.sourceFor(connection, { cwd: data.folder, on: data.on }).move(key, status); notes.push(`${key} moved to ${status}`); }
+      const repoKey = this.ticketRepoKey ?? (data.commonDir && repoKeyOf(data.on, data.commonDir));
+      try {
+        const source = this.sourceFor(connection, { cwd: data.folder, on: data.on });
+        if (!branch || !repoKey) throw new Error("Could not identify the linked branch.");
+        const item = { conn, key, branch, status, column: "done" };
+        const current = await source.get(key);
+        if (!current) throw new Error("Could not read the current ticket status.");
+        const result = current.status === status ? "current" : await this.applyWriteback(repoKey, item, source, "automatic");
+        notes.push(result === "unchanged" ? `Check the Tickets board for the update to ${key}`
+          : result === "current" ? `${key} is already in ${status}` : `${key} moved to ${status}`);
+      }
       catch (error) { notes.push(`Could not move ${key}: ${error.message ?? error}`); }
     }
     if (extras.removeWorktree && this.current?.loc.space) {
@@ -1309,7 +1478,8 @@ export default class PullRequest extends View {
 
   // ---- Ticket panel (view: "ticket", F1, F4, F5) ----
   initTicket() {
-    this.sourceFor = createSources({ exec, read: path => readTextFile(path), write: writeTextFile });
+    this.sourceFor = ticketSources();
+    this.links = createLinksStore({ dir: dataDir(), read: path => readTextFile(path), write: writeTextFile });
     this.mergeOptions = { deleteBranch: true, moveDone: true, removeWorktree: false };
     this.ticketItem = null;
     this.ticketDue = 0;
@@ -1412,7 +1582,7 @@ export default class PullRequest extends View {
   // ---- Start dialog (view: "start", F2) ----
   initStart(cx) {
     this.startProps = props().start;
-    this.sourceFor = createSources({ exec, read: path => readTextFile(path), write: writeTextFile });
+    this.sourceFor = ticketSources();
     this.links = createLinksStore({ dir: dataDir(), read: path => readTextFile(path), write: writeTextFile });
     const s = this.startState = { ready: false, steps: [], running: false, finished: false, harnesses: [], agentKey: null, move: false, assign: false,
       canMove: false, canAssign: false, moveTo: "", error: null };

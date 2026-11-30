@@ -3,9 +3,14 @@
 // here are dropped on every load and save. Imports nothing from herdr.
 import { matchHost, parseRemotes } from "./hosts.mjs";
 
-export const KINDS = { github: "GitHub", gitlab: "GitLab", local: "Local markdown folder", command: "Custom command" };
+export const KINDS = { github: "GitHub", gitlab: "GitLab", linear: "Linear", jira: "Jira", local: "Local markdown folder", command: "Custom command" };
 export const HOST_KINDS = ["github", "gitlab"];
-const COLUMNS = ["todo", "progress", "review", "done"];
+export const API_TRACKERS = ["linear", "jira"];
+export const JIRA_EDITIONS = { cloud: "Cloud", "data-center": "Data Center" };
+export const validLinearId = value => typeof value === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value);
+export const validJiraProject = value => typeof value === "string" && /^[A-Z][A-Z0-9_]{1,63}$/.test(value);
+export const validJiraType = value => typeof value === "string" && /^[0-9]{1,32}$/.test(value);
+export const validCredentialPath = value => typeof value === "string" && value.startsWith("/") && value.length <= 4096 && !/[\x00-\x1f\x7f-\x9f]/.test(value);
 const text = (value, limit = 200) => typeof value === "string" ? value.replace(/[\x00-\x1f\x7f]/g, "").slice(0, limit) : "";
 const id = (value) => /^[\w-]{1,40}$/.test(value ?? "") ? value : null;
 
@@ -17,10 +22,22 @@ export const defaultIntegrations = () => ({ version: 1, connections: [], repos: 
 export const repoKeyOf = (on, commonDir) => JSON.stringify([on ?? null, commonDir]);
 
 function connectionOf(raw) {
-  const kind = KINDS[raw?.kind] ? raw.kind : null, cid = id(raw?.id);
+  const kind = Object.hasOwn(KINDS, raw?.kind) ? raw.kind : null, cid = id(raw?.id);
   if (!kind || !cid) return null;
   const out = { id: cid, kind, role: HOST_KINDS.includes(kind) && raw.role === "host" ? "host" : raw.role === "tracker" || !HOST_KINDS.includes(kind) ? "tracker" : "both",
     name: text(raw.name, 60) || KINDS[kind] };
+  if (API_TRACKERS.includes(kind)) {
+    if (validCredentialPath(raw.credentialPath)) out.credentialPath = raw.credentialPath;
+    if (kind === "linear") {
+      if (validLinearId(raw.teamId)) out.teamId = raw.teamId;
+      if (out.teamId && validLinearId(raw.projectId)) out.projectId = raw.projectId;
+    } else {
+      out.edition = raw.edition === "data-center" ? "data-center" : "cloud";
+      if (validJiraProject(raw.projectKey)) out.projectKey = raw.projectKey;
+      if (out.projectKey && validJiraType(raw.issueTypeId)) out.issueTypeId = raw.issueTypeId;
+    }
+    return out;
+  }
   for (const [field, limit] of [["host", 100], ["folder", 400], ["command", 400], ["keyPattern", 100], ["urlTemplate", 300], ["prefix", 16]]) {
     const value = text(raw[field], limit).trim();
     if (value) out[field] = value;
@@ -33,14 +50,19 @@ function connectionOf(raw) {
 export function normalize(raw) {
   const out = defaultIntegrations();
   const seen = new Set();
+  const trackerOnly = new Set();
   for (const item of Array.isArray(raw?.connections) ? raw.connections : []) {
     const connection = connectionOf(item);
-    if (connection && !seen.has(connection.id)) { seen.add(connection.id); out.connections.push(connection); }
+    if (connection && !seen.has(connection.id)) {
+      seen.add(connection.id);
+      if (API_TRACKERS.includes(connection.kind)) trackerOnly.add(connection.id);
+      out.connections.push(connection);
+    }
   }
   for (const [key, repo] of Object.entries(raw?.repos && typeof raw.repos === "object" ? raw.repos : {})) {
     out.repos[key] = { tickets: (Array.isArray(repo?.tickets) ? repo.tickets : []).filter(c => seen.has(c)),
       scope: Object.fromEntries(Object.entries(repo?.scope ?? {}).filter(([c]) => seen.has(c)).map(([c, s]) => [c, text(s, 40)])),
-      host: repo?.host === "none" || seen.has(repo?.host) ? repo.host : null };
+      host: repo?.host === "none" || (seen.has(repo?.host) && !trackerOnly.has(repo.host)) ? repo.host : null };
   }
   for (const [cid, map] of Object.entries(raw?.statusMap && typeof raw.statusMap === "object" ? raw.statusMap : {})) {
     if (!seen.has(cid)) continue;
@@ -69,12 +91,14 @@ export function detectRepo(remotesOutput, connections = [], repoSettings = null)
 }
 
 // ---- pure edits, used by the settings tab ----
-const clone = (data) => structuredClone(data);
+// Settings contain JSON data only; Herdr's QuickJS runtime has no structuredClone.
+const clone = (data) => JSON.parse(JSON.stringify(data));
 const uniqueId = (data, kind) => { let n = 1; while (data.connections.some(c => c.id === `${kind}-${n}`)) n++; return `${kind}-${n}`; };
 
 export const addConnection = (data, kind) => {
   const next = clone(data), cid = uniqueId(next, kind);
-  next.connections.push({ id: cid, kind, role: HOST_KINDS.includes(kind) ? "both" : "tracker", name: KINDS[kind] });
+  const connection = connectionOf({ id: cid, kind });
+  if (connection) next.connections.push(connection);
   return next;
 };
 export const removeConnection = (data, cid) => {
@@ -91,7 +115,18 @@ export const removeConnection = (data, cid) => {
 export const setConnection = (data, cid, patch) => {
   const next = clone(data);
   const at = next.connections.findIndex(c => c.id === cid);
-  if (at >= 0) next.connections[at] = connectionOf({ ...next.connections[at], ...patch, id: cid, kind: next.connections[at].kind }) ?? next.connections[at];
+  if (at >= 0) {
+    const current = next.connections[at];
+    const updated = { ...current, ...patch, id: cid, kind: current.kind };
+    if (current.kind === "jira" && updated.edition !== current.edition) {
+      delete updated.credentialPath;
+      delete updated.projectKey;
+      delete updated.issueTypeId;
+    }
+    if (current.kind === "jira" && updated.projectKey !== current.projectKey) delete updated.issueTypeId;
+    if (current.kind === "linear" && updated.teamId !== current.teamId) delete updated.projectId;
+    next.connections[at] = connectionOf(updated) ?? current;
+  }
   return next;
 };
 export const setRepo = (data, key, patch) => {

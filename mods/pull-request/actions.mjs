@@ -27,7 +27,7 @@ export function safePath(path) {
 }
 
 export function webUrl(value) {
-  return /^https?:\/\/[a-z\d][a-z\d.:\[\]-]*(?:[/?#][^\s\x00-\x1f\x7f]*)?$/i.test(value ?? "") ? value : null;
+  return /^https?:\/\/(?:[a-z\d][a-z\d.:\[\]-]*|\[[a-f\d:.]+\](?::\d{1,5})?)(?:[/?#][^\s\x00-\x1f\x7f]*)?$/i.test(value ?? "") ? value : null;
 }
 
 // Bot reviewers are ignored: GitHub's Bot account type, GitLab's `bot` flag, or a login ending in [bot].

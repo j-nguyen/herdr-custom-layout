@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildBoard, columnOf, createLinksStore, keyInBranch, linkBranch, loadBoard, markMoved, writeBacks } from "./board.mjs";
+import { buildBoard, columnOf, createLinksStore, keyInBranch, linkBranch, loadBoard, markMoved, pendingWritebacks, updateLinkedTicket, writeBacks } from "./board.mjs";
 import { createHosts } from "./hosts.mjs";
 import { normalize, repoKeyOf } from "./integrations.mjs";
 import { createSources } from "./sources.mjs";
@@ -57,6 +57,91 @@ test("write-back happens once per ticket, only when mapped, and never for onlyOn
   assert.deepEqual(writeBacks(columns, { t: { ...statusMap.t, onPr: "" } }, {}), []);
   const noPr = buildBoard({ tickets: [entry("ENG-3", "Doing")], branches: ["ENG-3-x"], prs: [], links: {}, statusMap });
   assert.deepEqual(writeBacks(noPr, statusMap, {}), []);
+  const matching = buildBoard({ tickets: [entry("ENG-3", "In Review")], branches: ["ENG-3-x"],
+    prs: [{ number: 1, branch: "ENG-3-x", state: "OPEN" }], links: {}, statusMap });
+  assert.deepEqual(writeBacks(matching, statusMap, {}), []);
+});
+
+const automatic = { conn: "t", key: "ENG-3", branch: "ENG-3-x", status: "In Review", column: "review" };
+function writeBackFixture() {
+  let file = null, moves = 0, reads = 0;
+  let status = "Doing", moveResult = () => { status = automatic.status; }, readError, failSave = () => false;
+  const disk = {
+    read: async () => file,
+    write: async (_, text, expected) => {
+      if (file !== expected || failSave(JSON.parse(text).r?.[automatic.branch])) throw new Error("write failed");
+      file = text;
+    },
+  };
+  const makeStore = () => createLinksStore({ dir: "/fixture", ...disk });
+  const source = { async get() { reads++; if (readError) throw readError; return { status }; }, async move() { moves++; moveResult(); } };
+  let attempt = 0;
+  const run = (store, mode, item = automatic) => updateLinkedTicket({ store, repoKey: "r", item, source, mode, attempt: `claim-${++attempt}` });
+  const pending = async store => pendingWritebacks((await store.load()).r ?? {});
+  return {
+    makeStore, run, pending, moves: () => moves, reads: () => reads, setStatus: value => { status = value; },
+    moveAs: value => { moveResult = value; }, refuseReads: value => { readError = value; }, failSaveAs: value => { failSave = value; },
+  };
+}
+
+test("a remotely applied timeout survives restart and reconciles only from a fresh get", async () => {
+  const f = writeBackFixture(), store = f.makeStore();
+  f.moveAs(() => { f.setStatus(automatic.status); throw new Error("timeout"); });
+  await assert.rejects(f.run(store, "automatic"), /timeout/);
+  const restarted = f.makeStore();
+  const [claim] = await f.pending(restarted);
+  assert.deepEqual(claim, { ...automatic, attempt: "claim-1" });
+  const links = (await restarted.load()).r;
+  const changedMap = { t: { writeBack: true, onPr: "Another status" } };
+  const columns = buildBoard({ tickets: [entry("ENG-3", "Doing")], branches: [automatic.branch], prs: [{ branch: automatic.branch, state: "OPEN" }], links });
+  assert.deepEqual(writeBacks(columns, changedMap, links), []);
+  assert.equal(linkBranch(links, automatic.branch, "t", "ENG-3"), links);
+  assert.throws(() => linkBranch(links, automatic.branch, "t", "ENG-4"), /Resolve the pending/);
+  assert.equal(await f.run(restarted, "automatic"), "unchanged");
+  assert.equal(await f.run(restarted, "check", claim), "reconciled");
+  assert.deepEqual(await f.pending(restarted), []);
+  assert.deepEqual((await restarted.load()).r[automatic.branch], { conn: "t", key: "ENG-3", column: "review" });
+  assert.deepEqual([f.moves(), f.reads()], [1, 1]);
+});
+
+test("nonmatching and failed reads retain the claim until an explicit retry validates a fresh status", async () => {
+  const f = writeBackFixture(), store = f.makeStore();
+  f.moveAs(() => { throw new Error("timeout"); });
+  await assert.rejects(f.run(store, "automatic"), /timeout/);
+  const [claim] = await f.pending(store);
+  f.refuseReads(new Error("offline"));
+  await assert.rejects(f.run(store, "retry", claim), /offline/);
+  assert.equal(f.moves(), 1);
+  f.refuseReads(null);
+  assert.equal(await f.run(store, "check", claim), "needs-review");
+  assert.deepEqual(await f.pending(store), [claim]);
+  f.moveAs(() => f.setStatus(automatic.status));
+  assert.deepEqual((await Promise.all([f.run(store, "retry", claim), f.run(f.makeStore(), "retry", claim)])).sort(), ["moved", "unchanged"]);
+  assert.equal(f.moves(), 2);
+  assert.deepEqual(await f.pending(store), []);
+});
+
+test("a failed reservation sends nothing and failed acknowledgment prevents replay", async () => {
+  const f = writeBackFixture(), store = f.makeStore();
+  f.failSaveAs(link => Boolean(link?.writeback));
+  await assert.rejects(f.run(store, "automatic"), /write failed/);
+  assert.equal(f.moves(), 0);
+  f.failSaveAs(link => Boolean(link && !link.writeback));
+  await assert.rejects(f.run(store, "automatic"), /write failed/);
+  const [claim] = await f.pending(store);
+  assert.ok(claim);
+  assert.equal(await f.run(f.makeStore(), "automatic"), "unchanged");
+  await assert.rejects(f.run(store, "retry", claim), /write failed/);
+  assert.equal(f.moves(), 1);
+  f.failSaveAs(() => false);
+  assert.equal(await f.run(store, "check", claim), "reconciled");
+  assert.equal(f.moves(), 1);
+});
+
+test("competing board copies only let the persisted claim owner send a move", async () => {
+  const f = writeBackFixture();
+  assert.deepEqual((await Promise.all([f.run(f.makeStore(), "automatic"), f.run(f.makeStore(), "automatic")])).sort(), ["moved", "unchanged"]);
+  assert.equal(f.moves(), 1);
 });
 
 test("a merged PR moves its ticket once, only when mapped and not already done; merged PRs are not untracked", () => {

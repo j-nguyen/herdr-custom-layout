@@ -6,10 +6,43 @@ import { githubSource } from "./source-github.mjs";
 import { gitlabSource } from "./source-gitlab.mjs";
 import { localSource } from "./source-local.mjs";
 import { commandSource } from "./source-command.mjs";
+import { linearSource } from "./source-linear.mjs";
+import { jiraSource } from "./source-jira.mjs";
+import { trackerError } from "./source-http.mjs";
 
 export const CAPS = ["list", "get", "create", "move", "assign"];
-const LIMIT = { key: 64, title: 200, body: 4000, status: 40, assignee: 80, label: 40 };
+const LIMIT = { key: 64, title: 200, body: 4000, status: 200, assignee: 80, label: 40 };
 export const MAX_TICKETS = 200;
+export const MAX_DISCOVERY = 500;
+export const PAGE_SIZE = 100;
+export const ALL_CAPS = Object.fromEntries(CAPS.map(name => [name, true]));
+
+export function trackerScope(scope) {
+  if (scope !== "mine" && scope !== "team") throw trackerError("validation", "Choose the mine or team ticket scope.");
+  return scope;
+}
+
+export function trackerList(items) {
+  if (!Array.isArray(items)) throw trackerError("invalid-response");
+  return items;
+}
+
+export async function trackerPages(load, limit, first = null) {
+  const items = [], seen = new Set([first]);
+  let position = first;
+  for (let page = 0; page < 10; page++) {
+    const { values, next } = await load(position);
+    const batch = trackerList(values);
+    if (batch.length > PAGE_SIZE || (next !== null && (!batch.length || seen.has(next)))) throw trackerError("invalid-response");
+    const room = limit - items.length;
+    items.push(...batch.slice(0, room));
+    if (next === null) return { items, truncated: batch.length > room };
+    if (items.length >= limit) return { items, truncated: true };
+    seen.add(next);
+    position = next;
+  }
+  return { items, truncated: true };
+}
 
 /** A key must match the tracker's pattern, never start with "-" and hold no spaces or control characters. */
 export function keyOk(key, pattern) {
@@ -51,15 +84,15 @@ export function parseJson(text, what) {
 /** Expands `{key}` in a connection's URL template. */
 export const templateUrl = (template) => template ? (key) => template.replaceAll("{key}", encodeURIComponent(key)) : undefined;
 
-const ADAPTERS = { github: githubSource, gitlab: gitlabSource, local: localSource, command: commandSource };
+const ADAPTERS = { github: githubSource, gitlab: gitlabSource, local: localSource, command: commandSource, linear: linearSource, jira: jiraSource };
 
 /**
- * `sourceFor(connection, { cwd, on })` → TicketSource. `deps` = { exec, read, write }.
- * { kind, caps, keyPattern, url(key), list({scope}), get(key), create(f), move(key, status), assign(key) }
+ * `sourceFor(connection, { cwd, on })` → TicketSource. `deps` = { exec, read, write, trackerHttp }.
+ * { kind, caps, keyPattern, url(key), list({scope}), get(key), create(f), move(key, status), assign(key), checkAuth?(), metadata?() }
  */
 export function createSources(deps) {
   return function sourceFor(connection, ctx = {}) {
-    const adapter = ADAPTERS[connection?.kind];
+    const adapter = Object.hasOwn(ADAPTERS, connection?.kind) ? ADAPTERS[connection.kind] : null;
     if (!adapter) return null;
     const source = adapter(connection, { ...deps, ...ctx });
     const guard = (name) => async (...args) => {
@@ -67,10 +100,15 @@ export function createSources(deps) {
       return source[name](...args);
     };
     return { kind: connection.kind, id: connection.id, name: connection.name, caps: source.caps, keyPattern: source.keyPattern,
+      ...(source.checkAuth && { checkAuth: source.checkAuth, metadata: source.metadata }),
       url: (key) => webUrl(source.url?.(key)) ?? null,
       list: guard("list"), get: async (key) => source.get(checkKey(key, source.keyPattern)),
       create: guard("create"),
-      move: async (key, status) => { checkKey(key, source.keyPattern); return guard("move")(key, cap(status, LIMIT.status)); },
+      move: async (key, status) => {
+        checkKey(key, source.keyPattern);
+        if (typeof status === "string" && status.length > LIMIT.status) throw trackerError("validation", "Tracker status names must be 200 characters or fewer.");
+        return guard("move")(key, cap(status, LIMIT.status));
+      },
       assign: async (key) => { checkKey(key, source.keyPattern); return guard("assign")(key); } };
   };
 }

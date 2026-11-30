@@ -6,7 +6,7 @@ import { button, card, copy, label, pill, relativeTime } from "./ui.js";
 const RUN_TONE = { ok: "done", sent: "done", started: "done", failed: "blocked", lost: "blocked", timeout: "blocked", skipped: "muted" };
 const field = (t, view, id, value, apply, placeholder) => {
   const state = view.autoField(id, value, apply, placeholder);
-  return div().flex_1().min_w(0).px(6).py(2).rounded(5).border_1().border_color(t.border).bg(t.background).h(24).child(state ? Input.new(state) : div());
+  return div().flex_1().min_w(0).px(6).py(2).rounded(5).border_1().border_color(t.border).bg(t.background).h(30).child(state ? Input.new(state).h(24).w_full().text_size(12) : div());
 };
 const row = (t, name, control) => h_flex().gap(8).items_center().min_w(0).child(copy(name, t, 11).w(86).flex_none()).child(control);
 const toggle = (t, id, text, on, action) => button(t, id, `${on ? "☑" : "☐"} ${text}`, action);

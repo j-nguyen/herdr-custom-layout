@@ -33,6 +33,7 @@ const noRender = (name) => { if (rendering) throw new Error(`${name}.new(...) ca
 const { draw } = await import("./ui.js");
 const { mergeAction } = await import("./actions.mjs");
 const { checksOf } = await import("./data.mjs");
+const { setConnection } = await import("./integrations.mjs");
 hooks.deregister();
 after(() => { delete globalThis[Symbol.for(symbol)]; delete globalThis.localStorage; });
 
@@ -890,12 +891,137 @@ function withTracker(f, extra = {}) {
   globalThis[Symbol.for(symbol)].exec = (cmd, argv, opts) => {
     if (cmd !== "/opt/t") return exec(cmd, argv, opts);
     calls.push(argv);
-    return Promise.resolve(argv[0] === "list" ? json([{ key: "ENG-1", title: "One", status: "Todo" }, { key: "ENG-2", title: "Two", status: "Todo" }]) : ok(""));
+    return Promise.resolve(argv[0] === "list" ? json([{ key: "ENG-1", title: "One", status: "Todo" }, { key: "ENG-2", title: "Two", status: "Todo" }])
+      : argv[0] === "get" ? json({ key: argv[1], title: "One", status: "Todo" }) : ok(""));
   };
   f.files.set(`${DIR}/integrations.json`, JSON.stringify({ version: 1, connections: [{ ...TRACKER, canCreate: true }], repos: {}, statusMap: { t: { onStart: "Doing", onMerge: "Shipped" } }, branch: {}, ...extra }));
   return calls;
 }
 const json = (value) => ok(JSON.stringify(value));
+
+const JIRA = { id: "jira-1", kind: "jira", role: "tracker", name: "Fixture Jira", edition: "data-center",
+  credentialPath: "/dummy/jira.json", projectKey: "TEAM", issueTypeId: "2" };
+const jiraReply = data => json({ ok: true, status: 200, data, siteUrl: "https://jira.example/jira" });
+
+function mockTrackerHelper(response) {
+  const host = globalThis[Symbol.for(symbol)];
+  const exec = host.exec, calls = [];
+  host.exec = (cmd, argv, opts) => {
+    if (cmd !== "python3") return exec(cmd, argv, opts);
+    assert.deepEqual(argv.slice(0, 2), ["-I", "/app/mods/pull-request/tracker-http.py"]);
+    assert.deepEqual(opts, { on: null, timeout: 20000 });
+    const request = JSON.parse(argv[2]);
+    calls.push(request);
+    return Promise.resolve(response(request));
+  };
+  return calls;
+}
+
+test("Jira settings discard a late check, validate manual selection, and autosave its IDs", async () => {
+  const f = fixture();
+  const { projectKey, issueTypeId, ...initial } = JIRA;
+  f.files.set(`${DIR}/integrations.json`, JSON.stringify({ connections: [{ ...initial, edition: "cloud" }] }));
+  let release;
+  const stalled = new Promise(done => { release = done; });
+  const calls = mockTrackerHelper(({ provider, route, credentialPath }) => {
+    if (provider === "jira:cloud") { assert.equal(route, "/rest/api/3/myself"); return stalled; }
+    assert.equal(credentialPath, "/dummy/rotated.json");
+    const data = { "/rest/api/2/myself": { name: "me", displayName: "Fixture User" }, "/rest/api/2/project": [{ key: "TEAM", name: "My Project" }],
+      "/rest/api/2/project/TEAM": { key: "TEAM", name: "My Project", issueTypes: [{ id: "2", name: "Task" }] },
+      "/rest/api/2/project/TEAM/statuses": [{ statuses: [{ name: "In Review" }] }],
+    }[route];
+    assert.ok(data, route);
+    return jiraReply(data);
+  });
+  const view = opened(f, { view: "settings" });
+  await f.flush();
+  view.checkAuth(view.config.connections[0], f.cx);
+  view.checkAuth(view.config.connections[0], f.cx);
+  view.edit(f.cx, data => setConnection(data, JIRA.id, { edition: "data-center" }));
+  release(jiraReply({ accountId: "late" }));
+  await f.flush();
+  assert.equal(view.auth.has(JIRA.id), false);
+  assert.equal(view.discovery.has(JIRA.id), false);
+  assert.equal(view.config.connections[0].credentialPath, undefined);
+  assert.equal(calls.length, 1);
+
+  view.edit(f.cx, data => setConnection(data, JIRA.id, { credentialPath: "/dummy/rotated.json" }));
+  view.checkAuth(view.config.connections[0], f.cx);
+  await f.flush();
+  assert.equal(view.auth.get(JIRA.id).message, "Signed in as Fixture User");
+  assert.deepEqual(view.discovery.get(JIRA.id).projects, [{ id: "TEAM", name: "My Project" }]);
+  const projectInput = view.field(`${JIRA.id}.select.projectKey`, "", data => data);
+  let notified = 0;
+  const filterCx = { ...f.cx, notify: () => notified++ };
+  projectInput.type("TEAM", filterCx);
+  assert.equal(notified, 1);
+  assert.equal(view.config.connections[0].projectKey, undefined);
+  view.chooseTrackerValue(view.config.connections[0], "projectKey", projectInput.value(), f.cx);
+  await f.flush();
+  assert.deepEqual(view.discovery.get(JIRA.id).statuses, ["In Review"]);
+  assert.equal(view.config.connections[0].projectKey, projectKey);
+  view.chooseTrackerValue(view.config.connections[0], "issueTypeId", issueTypeId, f.cx);
+  await f.fire();
+  await f.fire();
+  assert.deepEqual(JSON.parse(f.files.get(`${DIR}/integrations.json`)).connections[0], { ...JIRA, credentialPath: "/dummy/rotated.json" });
+});
+
+test("the board, Start and Ticket view use the local Jira helper from a remote repo", async () => {
+  const f = fixture();
+  const repoKey = JSON.stringify(["machine.box", "/checkout/.git"]);
+  f.files.set(`${DIR}/integrations.json`, JSON.stringify({
+    connections: [JIRA], repos: { [repoKey]: { tickets: [JIRA.id], scope: { [JIRA.id]: "team" } } },
+    statusMap: { [JIRA.id]: { onStart: "Doing", onMerge: "Shipped" } }, branch: { base: "main" },
+  }));
+  f.state.git = async argv => {
+    if (argv.includes("--show-toplevel")) return ok("/checkout\n/checkout/.git\n");
+    if (argv[0] === "remote" || argv[0] === "for-each-ref") return ok("");
+    if (argv[0] === "rev-parse" && argv[3]?.startsWith("refs/heads/")) return { code: 1 };
+    return ok("abc\n");
+  };
+  let status = "Open";
+  const ticket = () => ({ key: "TEAM-1", fields: { project: { key: "TEAM" }, summary: "Fixture", status: { name: status }, description: "Example" } });
+  const calls = mockTrackerHelper(({ route, method, body, provider }) => {
+    assert.equal(provider, "jira:data-center");
+    if (route.endsWith("/search")) return jiraReply({ issues: [ticket()], startAt: 0, total: 1 });
+    if (route.includes("/issue/TEAM-1?fields=")) return jiraReply(ticket());
+    if (route.endsWith("?expand=transitions.fields")) return jiraReply({ transitions: [{ id: "4", to: { name: "Doing" } }, { id: "5", to: { name: "Shipped" } }] });
+    if (route.endsWith("/transitions") && method === "POST") {
+      status = body.transition.id === "4" ? "Doing" : "Shipped";
+      return jiraReply(null);
+    }
+    if (route.endsWith("/myself")) return jiraReply({ name: "fixture-user" });
+    if (route.endsWith("/assignee")) return jiraReply(null);
+    if (route.endsWith("/issue") && method === "POST") return jiraReply({ key: "TEAM-2" });
+    assert.fail(route);
+  });
+  const board = opened(f, { view: "board" });
+  await f.flush();
+  const entry = board.board.columns.todo[0];
+  assert.equal(entry.ticket.url, "https://jira.example/jira/browse/TEAM-1");
+  board.newTicketField().set_value("One new ticket");
+  board.createTicket(f.cx);
+  board.createTicket(f.cx);
+  await f.flush();
+  assert.equal(calls.filter(call => call.route.endsWith("/issue")).length, 1);
+
+  board.startDialog(entry, f.cx);
+  const start = opened(f, f.outputs.overlays.at(-1).props);
+  await f.flush();
+  start.beginStart(f.cx);
+  await f.flush();
+  assert.deepEqual(start.startState.steps.map(step => [step.id, step.ok]), [["worktree", true], ["space", true], ["move", true], ["assign", true], ["link", true]]);
+  assert.deepEqual(calls.find(call => call.route.endsWith("/assignee")).body, { name: "fixture-user" });
+
+  const panel = opened(f, { view: "ticket" });
+  await f.flush();
+  const branch = start.startBranch.value();
+  panel.ticketRepoKey = repoKey;
+  panel.ticketItem = { selected: { conn: JIRA.id, key: "TEAM-1", branch } };
+  const note = await panel.afterMerge({ branch, folder: "/checkout", on: "machine.box" }, { moveDone: true }, { kind: "merge" });
+  assert.match(note, /TEAM-1 moved to Shipped/);
+  assert.deepEqual(JSON.parse(f.files.get(`${DIR}/ticket-links.json`))[repoKey][branch], { conn: JIRA.id, key: "TEAM-1", column: "done" });
+});
 
 test("the ticket panel reads the ticket's own worktree, hands its prompt the ticket, and merges with the F5 extras", async () => {
   const f = fixture();
@@ -1094,7 +1220,8 @@ test("auto-merge and the merge queue do not move the ticket or offer worktree re
   f.state.extraSpaces = [];
   const view = opened(f, { view: "ticket" });
   await f.flush();
-  view.ticketItem = { selected: { conn: "t", key: "ENG-1" } };
+  view.ticketItem = { selected: { conn: "t", key: "ENG-1", branch: "ENG-1-x" } };
+  view.ticketRepoKey = "K";
   view.current = { loc: { cwd: "/wt", on: null, space: "s9" }, data: {} };
   const data = { folder: "/wt", on: null, pr: { number: 14 } };
   const extras = { moveDone: true, removeWorktree: true };

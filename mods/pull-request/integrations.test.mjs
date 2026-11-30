@@ -54,7 +54,7 @@ test("a stale write re-reads, re-applies the edit and retries once, then gives u
 
 test("tokens and unknown fields never reach the file", async () => {
   const d = disk(new Map([[`${dir}/integrations.json`, JSON.stringify({ version: 1, token: "ghp_secret",
-    connections: [{ id: "a", kind: "github", token: "ghp_secret", password: "x", name: "GH" }, { id: "../x", kind: "github" }, { id: "b", kind: "jira" }],
+    connections: [{ id: "a", kind: "github", token: "ghp_secret", password: "x", name: "GH" }, { id: "../x", kind: "github" }, { id: "b", kind: "unknown" }],
     repos: { k: { tickets: ["a", "gone"], host: "gone", extra: 1 } }, statusMap: { a: { todo: "Open", apiKey: "k" }, gone: {} } })]]));
   const store = createIntegrationsStore({ dir, ...d });
   const data = await store.change(x => x);
@@ -62,6 +62,29 @@ test("tokens and unknown fields never reach the file", async () => {
   assert.deepEqual(data.repos.k, { tickets: ["a"], scope: {}, host: null });
   assert.deepEqual(Object.keys(data.statusMap), ["a"]);
   assert.ok(!d.files.get(store.file).includes("ghp_secret") && !d.files.get(store.file).includes("apiKey"));
+});
+
+test("tracker configuration persists only provider metadata and resets dependent selections", async () => {
+  const teamId = "00000000-0000-0000-0000-000000000001";
+  const projectId = "00000000-0000-0000-0000-000000000002";
+  const data = normalize({
+    connections: [
+      { id: "linear", kind: "linear", role: "both", credentialPath: "/local/linear.json", teamId, projectId, token: "dropped", host: "dropped" },
+      { id: "jira", kind: "jira", credentialPath: "/local/jira.json", projectKey: "ABC", issueTypeId: "10004", siteUrl: "dropped", email: "dropped" },
+    ],
+    repos: { r: { tickets: ["linear", "jira"], host: "jira" } },
+  });
+  assert.deepEqual(data.connections, [
+    { id: "linear", kind: "linear", role: "tracker", name: "Linear", credentialPath: "/local/linear.json", teamId, projectId },
+    { id: "jira", kind: "jira", role: "tracker", name: "Jira", edition: "cloud", credentialPath: "/local/jira.json", projectKey: "ABC", issueTypeId: "10004" },
+  ]);
+  assert.equal(data.repos.r.host, null);
+  assert.equal(setConnection(data, "linear", { teamId: projectId }).connections[0].projectId, undefined);
+  assert.equal(setConnection(data, "jira", { projectKey: "NEW" }).connections[1].issueTypeId, undefined);
+  assert.equal(setConnection(data, "jira", { credentialPath: "relative.json" }).connections[1].credentialPath, undefined);
+  assert.deepEqual(setConnection(data, "jira", { edition: "data-center" }).connections[1],
+    { id: "jira", kind: "jira", role: "tracker", name: "Jira", edition: "data-center" });
+  assert.equal(addConnection(defaultIntegrations(), "jira").connections[0].edition, "cloud");
 });
 
 test("edits keep repos, status maps and connections consistent", () => {

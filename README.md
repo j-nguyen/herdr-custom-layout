@@ -107,11 +107,11 @@ The tree lists up to 500 entries per folder and 5,000 total. Search shows up to 
 
 ## Tickets and Integrations
 
-Everything below is personal: it lives in one folder, `<Herdr app home>/data/pull-request-integrations/`, and nothing is written into a repository. No token is stored anywhere. Sign in with the command-line tool of each service (`gh auth login`, `glab auth login`) or with your own script.
+Herdr saves your integration settings in `<Herdr app home>/data/pull-request-integrations/`. Settings contain connection metadata and the path to any tracker credential file. GitHub and GitLab sign in through their command-line tools.
 
 **Integrations** (the ⚙ on the board, **Integrations** in the command palette, or **Edit template ›** in a prompt preview) opens as a tab. Changes save themselves.
 
-- **Connections:** GitHub, GitLab (including self-hosted), a local folder of `KEY.md` files, or a custom command. A custom command is a program (no shell) that answers `list --scope mine|team` with a JSON array of `{ key, title, status, url, assignee }`, `get KEY`, `move KEY STATUS`, and optionally `create --title T --body B`. Exit code 0 means success. Each connection can be a code host, a tracker, or both. **Check sign-in** and **Sign in…** use the CLI.
+- **Connections** supports GitHub, GitLab (including self-hosted), Linear, Jira Cloud, Jira Data Center, a local folder of `KEY.md` files, and custom commands. GitHub and GitLab can serve as code hosts or ticket trackers. Linear and Jira are ticket trackers. A custom command runs without a shell and answers `list --scope mine|team` with a JSON array of `{ key, title, status, url, assignee }`, `get KEY`, `move KEY STATUS`, and optionally `create --title T --body B`. Exit code 0 means success.
 - **Repos:** the code host is detected from the remote, and you can pick which trackers a repo uses. **Off** turns pull request features off for a repo.
 - **Status mapping:** which tracker statuses count as To do, In progress, In review and Done, which status to move a ticket to when you start it, when its PR opens, and when it merges, and whether Herdr writes those moves back (once per ticket).
 - **Branch & PR:** the branch name template (`{key}-{slug}`), the base branch, the default agent and the PR footer. When a branch is linked to a ticket, the prompt that asks an agent to open the PR also asks it to end the description with the footer (`{key}` filled in). Herdr itself never posts to GitHub or GitLab.
@@ -120,6 +120,25 @@ Everything below is personal: it lives in one folder, `<Herdr app home>/data/pul
 The **Tickets** tab (top bar, or **Show Tickets**) shows a board for the focused repo. It refreshes every two minutes and backs off after a rate limit. A ticket lands in In progress when a branch name contains its key (or you linked it), and in In review when that branch has an open PR or MR. **Start** (on a To do card) creates a worktree and branch from the base you choose, opens a space with the agent you pick and the ticket in its first message, then moves and assigns the ticket in the tracker. If a tracker step fails, the worktree and agent stay and only that step is reported. Untracked branches and PRs offer **Link ticket…** (search the tickets that have no branch) and **Create from PR**. Without a tracker that can create tickets, the board shows **Open tracker ↗** instead of **＋ New**.
 
 A card click opens the **Ticket** panel: its PR or MR, **Ask … to fix** for failing checks and comments (the prompt includes the ticket), and a merge with options to delete the branch, move the ticket to Done, and remove the worktree afterwards.
+
+### Connect Linear or Jira
+
+Install Python 3.9 or later on the computer running Herdr. Create a plaintext JSON credential file there, outside your repository, with user-only permissions (for example, mode `0600`). Write the appropriate JSON below with your values. In **Integrations → Connections**, choose **+ Linear** or **+ Jira**, choose the Jira edition if applicable, and enter the absolute path to the file. **Check sign-in** shows the account and discovers teams or projects. Herdr reads the file for each request, so you can rotate the token in place.
+
+| Provider | Credential JSON |
+| --- | --- |
+| Linear personal API key | `{"kind":"linear","apiBase":"https://api.linear.app","token":"YOUR_KEY"}` |
+| Jira Cloud classic API token | `{"kind":"jira","edition":"cloud","siteUrl":"https://your-site.atlassian.net","authMode":"classic","email":"you@example.com","token":"YOUR_TOKEN"}` |
+| Jira Cloud scoped API token | `{"kind":"jira","edition":"cloud","siteUrl":"https://your-site.atlassian.net","authMode":"scoped","email":"you@example.com","token":"YOUR_TOKEN","cloudId":"YOUR_CLOUD_ID"}` |
+| Jira Data Center personal access token | `{"kind":"jira","edition":"data-center","siteUrl":"https://jira.example.com/jira","token":"YOUR_PAT"}` |
+
+For Linear, select a team and optionally a project. For Jira, select a project and choose an issue type before creating tickets. Use **Use ID** to check a selection beyond the discovery results. For Jira Data Center, include your server's context path such as `/jira` when present. HTTPS must have a certificate trusted by the local machine. The credential file is read by the local helper, including when you open a remote worktree.
+
+Enable the tracker under **Repos**. **Mine** lists tickets assigned to your account and **Team** lists tickets in the selected team or project. Check the available status names in **Status mapping**. If Jira requires extra fields for creating a ticket or moving it, complete the operation in Jira itself.
+
+If an automatic status update has an uncertain outcome, the board shows **Update needs review**. **Check update** reads the ticket's status. **Retry update** reads it first and sends one update if the target status has yet to be reached. Use destination status names in status mappings so Herdr can compare them to the ticket's current status.
+
+The native and automated checks exercise dummy connections. Run the QuickJS fixture with `node mods/pull-request/test-native/check.mjs`. Live sign-in requires your own provider credentials.
 
 ## Automations
 

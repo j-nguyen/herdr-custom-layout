@@ -124,5 +124,5 @@ test("lists are capped and unknown connection kinds have no source", async () =>
   const many = Array.from({ length: MAX_TICKETS + 50 }, (_, i) => ({ key: `K-${i}`, title: "t" }));
   const source = world(() => json(many)).sourceFor({ kind: "command", command: "x" }, ctx);
   assert.equal((await source.list()).length, MAX_TICKETS);
-  assert.equal(world().sourceFor({ kind: "jira" }, ctx), null);
+  assert.equal(world().sourceFor({ kind: "unknown" }, ctx), null);
 });
