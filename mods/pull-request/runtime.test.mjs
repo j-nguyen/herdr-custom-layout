@@ -6,13 +6,18 @@ const symbol = "pull-request.test.host";
 const hooks = registerHooks({
   resolve(specifier, context, next) {
     const modules = {
-      herdr: "agents checking exec focused hc knownAgents layout notify openOverlay panes run setShared shared spaces terminals theme window",
+      herdr: "agents checking closeOverlay exec focused hc knownAgents layout notify openOverlay panes props run setShared shared spaces terminals theme window",
       "gpui-kit": "View div image svg",
-      "gpui-base": "h_flex v_flex",
+      "gpui-base": "Editor EditorState h_flex TextView v_flex",
     };
     if (!modules[specifier]) return next(specifier, context);
-    const source = modules[specifier].split(" ").map(name => name === "View" ? "export class View {}" :
-      `export const ${name} = (...args) => globalThis[Symbol.for(${JSON.stringify(symbol)})].${name}(...args);`).join("\n");
+    const host = `globalThis[Symbol.for(${JSON.stringify(symbol)})]`;
+    const source = modules[specifier].split(" ").map(name => {
+      if (name === "View") return "export class View {}";
+      if (name === "TextView") return `export const TextView = { markdown: (...args) => ${host}.markdown(...args) };`;
+      if (name === "Editor" || name === "EditorState") return `export const ${name} = { new: (...args) => ${host}.${name}(...args) };`;
+      return `export const ${name} = (...args) => ${host}.${name}(...args);`;
+    }).join("\n");
     return { url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true };
   },
 });
@@ -47,6 +52,7 @@ function fixture({ on = "machine.box" } = {}) {
     hc: (argv) => { outputs.commands.push(argv); return state.send(); },
     layout: () => ({ id: "panel", children: [{ id: "panel-body", active: state.active }] }),
     notify: (n) => outputs.notices.push(n), panes: () => [shell, worker], openOverlay: spec => outputs.overlays.push(spec),
+    props: () => state.props, EditorState: options => ({ options, release() {} }),
     run: (...args) => outputs.actions.push(args), setShared: (...args) => outputs.shared.push(args),
     spaces: () => [space], terminals: () => state.terminalList, window: () => ({ visible: state.visible, platform: state.platform }),
   };
@@ -143,10 +149,42 @@ test("shows the rate limit in an uncached worktree during cooldown", async () =>
   assert.deepEqual(f.outputs.calls, []);
 });
 
+test("previews the exact copyable prompt without queuing an agent", () => {
+  const f = fixture();
+  const { data } = pullRequest(f);
+  data.pr.author = { login: "owner" };
+  const feedback = { id: "thread", source: "review-thread", reviewState: "COMMENTED", author: "reviewer", body: "Fix the guard" };
+  const discussion = { id: "discussion", source: "conversation", author: "reviewer", body: "General update" };
+  data.comments = [feedback, discussion];
+  f.view.previewPrompt(data, { comments: data.comments }, f.cx);
+  const [overlay] = f.outputs.overlays;
+  assert.equal(overlay.kind, "dialog");
+  assert.equal(f.outputs.clipboard.length, 0);
+  assert.match(overlay.props.promptPreview, /> Fix the guard/);
+  assert.doesNotMatch(overlay.props.promptPreview, /General update/);
+  f.view.send(data, { comments: data.comments }, null, f.cx);
+  assert.equal(f.outputs.clipboard[0], overlay.props.promptPreview);
+  f.state.props = overlay.props;
+  const preview = new PullRequest();
+  preview.init(null, f.cx);
+  assert.equal(preview.promptEditor.options.value, overlay.props.promptPreview);
+  assert.equal(preview.promptEditor.options.readonly, true);
+  preview.copyPreview(f.cx);
+  assert.equal(f.outputs.clipboard[1], overlay.props.promptPreview);
+  assert.deepEqual(f.outputs.commands, []);
+  assert.equal(f.view.pending.size, 0);
+});
+
 test("renders clean, merged and rate-limited pull requests without empty children", () => {
   const { view } = fixture();
   const rendered = [];
+  const markdown = [];
+  const ids = [];
   const widget = new Proxy({
+    id(value) {
+      ids.push(value);
+      return widget;
+    },
     child(value) {
       assert.ok(value === widget || typeof value === "string", "Expected a valid Herdr child");
       if (typeof value === "string") rendered.push(value);
@@ -161,15 +199,37 @@ test("renders clean, merged and rate-limited pull requests without empty childre
       return widget;
     },
   }, { get: (target, key) => target[key] ?? (() => widget) });
-  for (const name of ["div", "svg", "image", "h_flex", "v_flex"]) globalThis[Symbol.for(symbol)][name] = () => widget;
+  const host = globalThis[Symbol.for(symbol)];
+  for (const name of ["div", "svg", "image", "h_flex", "v_flex"]) host[name] = () => widget;
+  host.markdown = (id, body) => {
+    markdown.push([id, body]);
+    return widget;
+  };
   const theme = new Proxy({}, { get: () => "#333333" });
-  const pr = { number: 14, title: "A pull request", mergeStateStatus: "CLEAN" };
-  const data = { kind: "pr", comments: [], checks: [{ name: "Passing unit tests", status: "passed" }] };
+  const pr = { number: 14, title: "A pull request", mergeStateStatus: "CLEAN", additions: 12345, deletions: 6789, changedFiles: 1234, author: { login: "owner" } };
+  const body = "<!-- review metadata -->\n\n**Check this**\n\n- Use `git status`.";
+  const comments = [
+    { id: "thread", source: "review-thread", reviewState: "COMMENTED", author: "reviewer", body },
+    { id: "conversation", source: "conversation", author: "reviewer", body: "General update" },
+  ];
+  const data = { kind: "pr", comments, checks: [{ name: "Passing unit tests", status: "passed" }] };
   draw(view, theme, { data: { ...data, pr: { ...pr, state: "OPEN" } } });
   assert.ok(rendered.includes(pr.title));
+  assert.ok(rendered.includes("+12,345") && rendered.includes("−6,789"));
+  assert.ok(rendered.some(text => text.includes("1,234 files")));
+  assert.equal(rendered.filter(text => text === "1 passed").length, 1);
   assert.ok(rendered.includes("Show 1 finished check"));
   assert.ok(!rendered.includes("Passing unit tests"));
-  draw(view, theme, { data: { ...data, pr: { ...pr, state: "MERGED" } } });
+  assert.deepEqual(markdown, [["pr-comment-body-thread", body], ["pr-comment-body-conversation", "General update"]]);
+  assert.ok(ids.includes("pr-pick-comment-0"));
+  assert.ok(!ids.includes("pr-pick-comment-1"));
+  view.menu = { id: "all", selection: { comments: [comments[0]] } };
+  draw(view, theme, { data: { ...data, pr: { ...pr, state: "OPEN" } } });
+  assert.ok(rendered.includes("Preview prompt"));
+  view.menu = null;
+  const checks = [...data.checks, { name: "Failing unit tests", status: "failed" }];
+  draw(view, theme, { data: { ...data, checks, pr: { ...pr, state: "MERGED" } } });
+  assert.equal(rendered.filter(text => text === "1 of 2 failed").length, 1);
   draw(view, theme, { error: { kind: "rate" } });
   assert.ok(rendered.some(text => text.includes("rate limited")));
 });
@@ -256,7 +316,10 @@ test("opens the local review file at its line and opens the reply URL as a brows
 test("starts a chosen installed harness in the current worktree with the review prompt", async () => {
   const f = fixture(), { data } = pullRequest(f);
   const program = { key: "codex", name: "Codex", run: ["codex", "--no-daemon"], installed: true };
-  const comment = { path: "src/test.js", line: 19, url: "https://github.com/owner/repo/pull/14#discussion_r92", body: "Keep the input when Esc closes the picker." };
+  const comment = { id: "thread", source: "review-thread", reviewState: "COMMENTED", author: "reviewer", path: "src/test.js", line: 19,
+    url: "https://github.com/owner/repo/pull/14#discussion_r92", body: "Keep the input when Esc closes the picker." };
+  data.pr.author = { login: "owner" };
+  data.comments = [comment];
   f.view.send(data, { comments: [comment] }, { program }, f.cx);
   await f.flush();
   assert.equal(f.outputs.actions.length, 1);

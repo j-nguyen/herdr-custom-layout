@@ -19,8 +19,9 @@ test("only offers agents in the exact space, worktree and branch", () => {
 
 test("passes untrusted check and review content as one argv and rejects traversal and unsafe URLs", () => {
   const malicious = "'`touch /tmp/bad` $(false)\x1b[31m";
-  const data = { pr: { number: 14, url: "https://github.com/owner/repo/pull/14" } };
-  const task = taskFor(data, { checks: [{ name: malicious, lines: { last: [malicious] } }], comments: [{ body: malicious, path: "src/a.js", line: 6 }] });
+  const comment = { id: "inline", source: "review-thread", reviewState: "COMMENTED", author: "reviewer", body: malicious, path: "src/a.js", line: 6 };
+  const data = { pr: { number: 14, url: "https://github.com/owner/repo/pull/14", author: { login: "owner" } }, comments: [comment] };
+  const task = taskFor(data, { checks: [{ name: malicious, lines: { last: [malicious] } }], comments: [comment] });
   assert.ok(task.includes("> '`touch /tmp/bad` $(false)"));
   assert.ok(!task.includes("\x1b"));
   assert.ok(task.includes("src/a.js:6"));
@@ -31,4 +32,21 @@ test("passes untrusted check and review content as one argv and rejects traversa
   assert.equal(webUrl("javascript:alert(1)"), null);
   assert.equal(webUrl("https://github.com@other.example/foo"), null);
   assert.equal(webUrl("https://ci.example/jobs?id=4&team=x"), "https://ci.example/jobs?id=4&team=x");
+});
+
+test("uses only selected submitted review feedback from the current PR data", () => {
+  const inline = { id: "inline", source: "review-thread", reviewState: "COMMENTED", author: "reviewer", body: "Fix the guard" };
+  const changes = { id: "changes", source: "change-request", author: "another-reviewer", body: "Add a regression test" };
+  const discussion = { id: "discussion", source: "conversation", author: "reviewer", body: "General update" };
+  const resolved = { ...inline, id: "resolved", resolved: true, body: "Resolved finding" };
+  const draft = { ...inline, id: "draft", reviewState: "PENDING", body: "Unsubmitted finding" };
+  const self = { ...inline, id: "self", author: "OWNER", body: "Author note" };
+  const comments = [inline, changes, discussion, resolved, draft, self];
+  const data = { pr: { number: 14, author: { login: "owner" } }, comments };
+  const task = taskFor(data, { comments });
+  assert.match(task, /Review comment from reviewer:\n\n> Fix the guard/);
+  assert.match(task, /Change request from another-reviewer:\n\n> Add a regression test/);
+  for (const comment of [discussion, resolved, draft, self]) assert.ok(!task.includes(comment.body));
+  assert.equal(taskFor(data, { comments: [{ ...resolved, resolved: false }] }), null);
+  assert.equal(taskFor(data, { comments: [discussion] }), null);
 });

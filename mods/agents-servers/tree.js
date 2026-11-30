@@ -38,13 +38,6 @@ export function buildTree(ordered, agents, placed) {
   return tree;
 }
 
-// Move the active worktree above its siblings.
-export function activeWorktreeFirst(worktrees) {
-  const active = worktrees.findIndex(row => row.w.active);
-  if (active <= 0) return worktrees;
-  return [worktrees[active], ...worktrees.slice(0, active), ...worktrees.slice(active + 1)];
-}
-
 // The tree for a chip (D4): "all" is as it is; the others drop what they hide, then the worktrees
 // and spaces left empty. Bottom groups (Unassigned, Docker) are the caller's: they follow `showsServers`.
 export const showsServers = (filter) => filter === "all" || filter === "servers";
@@ -78,7 +71,7 @@ export function filterTree(tree, filter) {
   return out;
 }
 
-// Keep next and previous agent navigation stable when the active worktree moves.
+// Visit pinned agents first, then the agents in tree order.
 export function agentOrder(pinned, tree) {
   const out = pinned.map((a) => a.address);
   for (const node of tree) {

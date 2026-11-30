@@ -86,12 +86,23 @@ test("distinguishes missing PR, default branch, logged out, rate limit and non-G
 });
 
 test("keeps the first inline request, detects replies, and excludes your own comments", () => {
-  const thread = { id: "thread", path: "a.js", line: 4, first: { nodes: [{ author: { login: "reviewer" }, body: "First request" }] },
+  const thread = { id: "thread", path: "a.js", line: 4, first: { nodes: [{ author: { login: "reviewer" }, body: "First request", pullRequestReview: { state: "COMMENTED" } }] },
     last: { totalCount: 2, nodes: [{ author: { login: "reviewer" } }] } };
   const comments = commentsOf({ nodes: [thread] }, [{ id: "mine", author: { login: "me" }, body: "My reply" }]);
   assert.equal(comments[0].body, "First request");
+  assert.equal(comments[0].source, "review-thread");
+  assert.equal(comments[0].reviewState, "COMMENTED");
+  assert.equal(comments[1].source, "conversation");
   assert.equal(newComments(comments, { thread: 1 }, "me"), 1);
   assert.equal(newComments(comments, commentSnapshot(comments), "me"), 0);
   assert.equal(newComments(comments, null, "me"), 0);
   assert.deepEqual(failureLines("test\tcase\t2026-11-29T00:00:00Z \x1b[31mAssertionError\x1b[0m\n"), ["AssertionError"]);
+});
+
+test("adds submitted change requests with bodies to the comment list", () => {
+  const review = { id: "review", state: "CHANGES_REQUESTED", body: "Please add a test", author: { login: "reviewer" } };
+  const approved = { ...review, id: "approved", state: "APPROVED" };
+  const empty = { ...review, id: "empty", body: " " };
+  const comments = commentsOf({}, [], [review, approved, empty]);
+  assert.deepEqual(comments.map(c => [c.id, c.source, c.author]), [["review", "change-request", "reviewer"]]);
 });

@@ -2,7 +2,7 @@ export const POLL = 60000;
 export const RUNNING_POLL = 15000;
 const MIN_BACKOFF = 300000;
 const MAX_BACKOFF = 3600000;
-const PR_FIELDS = "number,title,url,state,isDraft,headRefName,baseRefName,additions,deletions,changedFiles,updatedAt,reviewDecision,mergeStateStatus,latestReviews,reviewRequests,statusCheckRollup";
+const PR_FIELDS = "number,title,url,author,state,isDraft,headRefName,baseRefName,additions,deletions,changedFiles,updatedAt,reviewDecision,mergeStateStatus,latestReviews,reviewRequests,statusCheckRollup";
 const THREADS = `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
@@ -10,7 +10,7 @@ const THREADS = `query($owner: String!, $name: String!, $number: Int!) {
         totalCount
         nodes {
           id isResolved path line
-          first: comments(first: 1) { nodes { author { login } body url } }
+          first: comments(first: 1) { nodes { author { login } body url pullRequestReview { state } } }
           last: comments(last: 1) { totalCount nodes { author { login } createdAt } }
         }
       }
@@ -71,14 +71,20 @@ export function cleanText(value) {
   return String(value ?? "").replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
 }
 
-export function commentsOf(threads, conversation) {
-  return [...(threads.nodes ?? []).flatMap((thread) => {
+export function commentsOf(threads, conversation, reviews = []) {
+  const inline = (threads.nodes ?? []).flatMap((thread) => {
     const first = thread.first?.nodes?.[0], last = thread.last?.nodes?.[0];
-    return first ? [{ id: thread.id, resolved: thread.isResolved, path: thread.path, line: thread.line,
+    return first ? [{ id: thread.id, source: "review-thread", reviewState: first.pullRequestReview?.state,
+      resolved: thread.isResolved, path: thread.path, line: thread.line,
       author: first.author?.login, body: first.body, url: first.url,
       replyAuthor: last?.author?.login, count: thread.last?.totalCount ?? 1, createdAt: last?.createdAt }] : [];
-  }), ...(conversation ?? []).map(c => ({ id: c.id ?? c.url, author: c.author?.login, replyAuthor: c.author?.login,
-    body: c.body, url: c.url, count: 1, createdAt: c.createdAt }))];
+  });
+  const changes = (reviews ?? []).filter(review => review.state === "CHANGES_REQUESTED" && review.body?.trim())
+    .map(review => ({ id: review.id, source: "change-request", author: review.author?.login, replyAuthor: review.author?.login,
+      body: review.body, url: review.url, count: 1, createdAt: review.submittedAt }));
+  const discussion = (conversation ?? []).map(c => ({ id: c.id ?? c.url, source: "conversation",
+    author: c.author?.login, replyAuthor: c.author?.login, body: c.body, url: c.url, count: 1, createdAt: c.createdAt }));
+  return [...inline, ...changes, ...discussion];
 }
 
 export function commentSnapshot(comments) {
@@ -187,7 +193,7 @@ export function createReader(exec) {
         const hasThreads = Array.isArray(threads?.nodes);
         const hasConversation = Array.isArray(conversation.value?.comments);
         return {
-          comments: commentsOf(hasThreads ? threads : {}, hasConversation ? conversation.value.comments : []),
+          comments: commentsOf(hasThreads ? threads : {}, hasConversation ? conversation.value.comments : [], pr.latestReviews),
           commentsError: !hasThreads || !hasConversation,
           login: viewer.value,
           limited: hasThreads && threads.totalCount > threads.nodes.length,

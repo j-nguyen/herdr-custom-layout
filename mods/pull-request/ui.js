@@ -1,5 +1,6 @@
 import { div, image, svg } from "gpui-kit";
-import { h_flex, v_flex } from "gpui-base";
+import { Editor, h_flex, TextView, v_flex } from "gpui-base";
+import { reviewFeedback } from "./actions.mjs";
 import { cleanText, summary } from "./data.mjs";
 
 const messages = {
@@ -26,8 +27,8 @@ const MERGE = {
 };
 
 const copy = (value, t, size = 11, tone = "muted") => div().min_w(0).text_size(size).text_color(t[tone]).child(cleanText(value));
-const count = (n, term) => `${n} ${term}${n === 1 ? "" : "s"}`;
-const dot = (t, tone) => div().size(6).rounded(3).flex_none().bg(t[tone]);
+const number = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+const count = (n, term) => `${number(n)} ${term}${n === 1 ? "" : "s"}`;
 const pill = (t, text, tone) => div().flex_none().px(6).py(2).rounded(4).bg(t[tone] + "26").text_size(10).text_color(t[tone]).font_semibold().child(text);
 const card = (t) => v_flex().min_w(0).flex_none().gap(5).p(9).rounded(7).border_1().border_color(t.border).bg(t.raised);
 const label = (t, title) => copy(title, t, 11, "muted").font_semibold();
@@ -53,7 +54,8 @@ export function splitSend(view, t, data, id, selection, pick, { full = false, pr
   const parts = [selection.checks?.length && count(selection.checks.length, "check"), selection.comments?.length && count(selection.comments.length, "comment")].filter(Boolean);
   const task = selection.create ? "open it" : `fix ${parts.join(" + ")}`;
   const title = !name ? "Copy as a prompt" : queued ? `Queue for ${name}${full ? ` · ${selection.create ? "open a PR" : task}` : ""}` : full ? `Ask ${name} to ${task}` : `Send to ${name}`;
-  const main = button(t, `pr-send-${id}`, title, (_e, cx) => view.send(data, selection, pick, cx), { primary, icon: name && agentLogo(t, pick.program), hint: title });
+  const hint = queued ? `Send this prompt to ${name} when the agent is idle` : title;
+  const main = button(t, `pr-send-${id}`, title, (_e, cx) => view.send(data, selection, pick, cx), { primary, icon: name && agentLogo(t, pick.program), hint });
   if (full) main.flex_1().h(30).font_semibold();
   return h_flex().min_w(0).gap(2).items_center().when(full, el => el.w_full())
     .child(main).child(button(t, `pr-pick-${id}`, view.menu?.id === id ? "▴" : "▾", (_e, cx) => {
@@ -63,8 +65,9 @@ export function splitSend(view, t, data, id, selection, pick, { full = false, pr
 
 export function drawPicker(view, t, data, { running, harnesses }) {
   const menu = view.menu;
-  const row = (id, program, title, detail, hint, enabled, pick) => h_flex().id(`pr-agent-${id}`).min_w(0).min_h(27).px(5).py(3).gap(6).items_center().rounded(4).flex_none()
-    .when(enabled, el => el.cursor_pointer().hover(s => s.bg(t.hover)).on_click((_e, cx) => view.send(data, menu.selection, pick, cx)))
+  const send = (pick) => (_e, cx) => view.send(data, menu.selection, pick, cx);
+  const row = (id, program, title, detail, hint, enabled, action) => h_flex().id(`pr-agent-${id}`).min_w(0).min_h(27).px(5).py(3).gap(6).items_center().rounded(4).flex_none()
+    .when(enabled, el => el.cursor_pointer().hover(s => s.bg(t.hover)).on_click(action))
     .child(program ? agentLogo(t, program) : copy("▣", t).size(16))
     .child(v_flex().flex_1().min_w(0).child(copy(title, t, 11, enabled ? "foreground" : "dim").truncate())
       .when(Boolean(detail), el => el.child(copy(detail, t, 10, "dim").truncate())))
@@ -73,12 +76,23 @@ export function drawPicker(view, t, data, { running, harnesses }) {
     .child(h_flex().justify_between().items_center().child(copy(`Working in ${data.branch}`, t, 10).truncate())
       .child(button(t, "pr-agent-close", "×", (_e, cx) => { view.menu = null; cx.notify(); }, { hint: "Close agent picker" })))
     .when(!running.length, el => el.child(copy("No agents in this worktree", t, 10, "dim")))
-    .children(running.map(agent => row(agent.address, agent.program, agent.program.name, `${agent.tab_name || agent.title} · ${agent.status}`, ["idle", "done"].includes(agent.status) ? "" : "queued until idle", true, { agent, program: agent.program })))
+    .children(running.map(agent => row(agent.address, agent.program, agent.program.name, `${agent.tab_name || agent.title} · ${agent.status}`, ["idle", "done"].includes(agent.status) ? "" : "queued until idle", true, send({ agent, program: agent.program }))))
     .child(copy("Start a new one in this worktree", t, 10).pt(4))
     .child(v_flex().id("pr-agent-picker").max_h(140).overflow_y_scroll().gap(2)
-      .children(harnesses.map(program => row(`new-${program.key}`, program, program.name, null, program.installed ? "new tab" : "not installed", program.installed, { program }))))
+      .children(harnesses.map(program => row(`new-${program.key}`, program, program.name, null, program.installed ? "new tab" : "not installed", program.installed, send({ program })))))
     .child(div().h(1).bg(t.border))
-    .child(row("copy", null, "Copy as a prompt", null, "any agent", true, null)));
+    .child(row("preview", null, "Preview prompt", null, "", true, (_e, cx) => view.previewPrompt(data, menu.selection, cx)))
+    .child(row("copy", null, "Copy as a prompt", null, "any agent", true, send(null))));
+}
+
+export function drawPromptPreview(view, t) {
+  return v_flex().id("pr-prompt-preview").size_full().min_h(0).p(12).gap(8).bg(t.popover)
+    .child(h_flex().gap(6).items_center().flex_none()
+      .child(copy("Prompt preview", t, 13, "foreground").font_semibold())
+      .child(div().flex_1())
+      .child(button(t, "pr-preview-copy", view.previewCopied ? "Copied" : "Copy prompt", (_e, cx) => view.copyPreview(cx), { primary: true }))
+      .child(button(t, "pr-preview-close", "Close", () => view.closePreview())))
+    .child(Editor.new(view.promptEditor).flex_1().min_h(0));
 }
 
 export function relativeTime(value) {
@@ -98,24 +112,23 @@ function elapsed(check) {
   return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
 }
 
-function metric(t, name, value, detail, tone) {
-  return card(t).flex_1().min_w(0).p(7).gap(3)
-    .child(copy(name, t, 10))
-    .child(h_flex().gap(4).items_center().child(dot(t, tone)).child(copy(value, t, 12, tone).font_semibold()))
-    .child(copy(detail, t, 10, "dim"));
+function checkResult(t, { failed, running, passed, total }) {
+  if (failed) return pill(t, `${number(failed)} of ${number(total)} failed`, "ansi1");
+  if (running) return pill(t, `${number(running)} of ${number(total)} running`, "ansi3");
+  if (passed === total) return pill(t, `${number(total)} passed`, "ansi2");
+  return pill(t, `${number(passed)} of ${number(total)} passed`, "dim");
 }
 
-function mergeBanner(t, pr, status) {
+function mergeBanner(t, pr) {
   if (pr.state !== "OPEN") return null;
   const why = [];
   if (pr.isDraft) why.push(MERGE.DRAFT);
   if (pr.mergeStateStatus === "DIRTY" || pr.mergeStateStatus === "BEHIND") why.push(MERGE[pr.mergeStateStatus]);
-  if (status.failed) why.push(`${count(status.failed, "failing check")}`);
   if (pr.reviewDecision === "CHANGES_REQUESTED") why.push("changes requested");
   if (pr.reviewDecision === "REVIEW_REQUIRED" && pr.mergeStateStatus === "BLOCKED") why.push("review required");
   if (!why.length && MERGE[pr.mergeStateStatus]) why.push(MERGE[pr.mergeStateStatus]);
   if (!why.length) return pr.mergeStateStatus === "UNKNOWN" ? copy("GitHub is calculating mergeability", t) : null;
-  const tone = status.failed || pr.mergeStateStatus === "DIRTY" ? "blocked" : "working";
+  const tone = pr.mergeStateStatus === "DIRTY" ? "blocked" : "working";
   return h_flex().gap(6).items_center().px(8).py(5).rounded(5).bg(t[tone] + "20")
     .child(copy("⊗", t, 11, tone)).child(copy(`Can’t merge: ${why.join(", ")}`, t, 11, tone));
 }
@@ -134,14 +147,16 @@ function section(t) {
   return v_flex().w_full().min_w(0).flex_none().border_t(1).border_color(t.border).gap(5).px(12).py(8);
 }
 
-function checksSection(view, t, data) {
+function checksSection(view, t, data, status) {
   const failing = data.checks.filter(c => c.status === "failed");
   const running = data.checks.filter(c => c.status === "running");
   const finished = data.checks.filter(c => c.status !== "failed" && c.status !== "running");
   const rerun = failing.some(c => c.runId);
   const rows = [...failing, ...running, ...(view.showAllChecks ? finished : [])];
   const finishedLabel = view.showAllChecks ? "Hide finished checks" : `Show ${count(finished.length, "finished check")}`;
-  return section(t).child(h_flex().justify_between().items_center().gap(6).child(label(t, "Checks"))
+  return section(t).child(h_flex().justify_between().items_center().gap(6)
+    .child(h_flex().items_center().gap(6).child(label(t, "Checks"))
+      .when(status.total > 0, el => el.child(checkResult(t, status))))
     .when(rerun, el => el.child(button(t, "pr-rerun", "Re-run failed", (_e, cx) => view.rerun?.(data, failing, cx), { enabled: !view.busy }))))
     .when(!data.checks.length, el => el.child(copy("No checks reported", t)))
     .children(rows.map((check, i) => {
@@ -179,7 +194,8 @@ function reviewsSection(t, reviews) {
 function commentsSection(view, t, data) {
   const comments = view.resolved ? data.comments : data.comments.filter(c => !c.resolved);
   const resolved = data.comments.some(c => c.resolved);
-  return section(t).child(h_flex().justify_between().items_center().gap(6).child(label(t, "Comments"))
+  const heading = ["Comments", comments.length ? number(comments.length) : "", data.newComments ? `${number(data.newComments)} new` : ""].filter(Boolean).join(" · ");
+  return section(t).child(h_flex().justify_between().items_center().gap(6).child(label(t, heading))
     .when(resolved, el => el.child(button(t, "pr-comment-filter", view.resolved ? "All threads" : "Open only", (_e, cx) => { view.resolved = !view.resolved; cx.notify(); }))))
     .when(data.commentsLoading, el => el.child(copy("Loading comments…", t)))
     .when(data.commentsError, el => el.child(copy("GitHub did not return all comments", t, 11, "working")))
@@ -189,42 +205,31 @@ function commentsSection(view, t, data) {
       .child(h_flex().gap(6).items_center().min_w(0)
         .child(copy(c.author || "Review comment", t, 11, "foreground").font_semibold().truncate())
         .when(Boolean(c.path), el => el.child(copy(`${c.path}${c.line ? `:${c.line}` : ""}`, t, 10, "dim").flex_1().truncate()))
+        .when(c.source === "change-request", el => el.child(copy("Changes requested", t, 10, "working")))
         .when(c.resolved, el => el.child(copy("Resolved", t, 10, "dim")))
         .child(copy(relativeTime(c.createdAt), t, 10, "dim").flex_none()))
-      .child(copy(c.body, t, 12, "foreground").whitespace_normal())
+      .child(TextView.markdown(`pr-comment-body-${c.id ?? i}`, cleanText(c.body))
+        .w_full().min_w(0).text_size(12).text_color(t.foreground).selectable(true).scrollable(false)
+        .on_link_click((url, cx) => view.openUrl(url, cx)))
       .child(h_flex().flex_wrap().gap(5).items_center()
         .when(Boolean(c.path), el => el.child(button(t, `pr-file-${i}`, "Open file", () => view.openFile?.(data, c), { enabled: view.canOpenFile?.(data, c) ?? false })))
-        .child(view.sendButton?.(t, data, `comment-${i}`, { comments: [c] }))
+        .when(reviewFeedback(data.pr, c), el => el.child(view.sendButton(t, data, `comment-${i}`, { comments: [c] })))
         .when(Boolean(c.url), el => el.child(button(t, `pr-reply-${i}`, "Reply", (_e, cx) => view.openUrl?.(c.url, cx)))))));
 }
 
 function prBody(view, t, data) {
-  const { pr, comments } = data, s = summary(pr, data.checks);
-  const reviews = reviewsOf(pr), approvals = reviews.filter(r => r.state === "APPROVED").length;
-  const requested = pr.reviewRequests?.length ?? 0;
-  const [review, reviewTone] = REVIEW[pr.reviewDecision] ?? ["Awaiting review", "muted"];
-  const open = comments.filter(c => !c.resolved).length;
-  const checkTone = s.failed ? "ansi1" : s.running ? "ansi3" : s.passed ? "ansi2" : "dim";
-  const checks = s.failed ? `${s.failed} failing` : s.running ? `${s.running} running` : s.total ? `${s.passed} passed` : "No checks";
-  const checksDetail = (s.failed || s.running) ? [`${s.passed} passed`, s.failed && s.running ? `${s.running} running` : ""].filter(Boolean).join(" · ") : "";
-  const reviewDetail = [count(approvals, "approval"), requested ? `${requested} requested` : ""].filter(Boolean).join(" · ");
-  const total = comments.reduce((n, c) => n + c.count, 0);
-  const commentDetail = [`${total} total`, data.newComments ? `${data.newComments} new` : ""].filter(Boolean).join(" · ");
-  const commentCount = data.commentsLoading ? "Loading…" : data.commentsError ? `${open} loaded` : `${open} open`;
-  const banner = mergeBanner(t, pr, s);
+  const { pr } = data;
+  const banner = mergeBanner(t, pr);
   return v_flex().w_full().min_w(0)
     .child(v_flex().w_full().flex_none().min_w(0).px(12).py(9).gap(7)
       .child(copy(pr.title, t, 15, "foreground").font_semibold().whitespace_normal())
       .child(h_flex().gap(4).flex_wrap().items_center()
         .child(copy(`${pr.headRefName} → ${pr.baseRefName} ·`, t, 10).truncate())
-        .child(copy(`+${pr.additions ?? 0}`, t, 10, "done")).child(copy(`−${pr.deletions ?? 0}`, t, 10, "blocked"))
+        .child(copy(`+${number(pr.additions ?? 0)}`, t, 10, "done")).child(copy(`−${number(pr.deletions ?? 0)}`, t, 10, "blocked"))
         .child(copy(`· ${count(pr.changedFiles ?? 0, "file")} · ${relativeTime(pr.updatedAt)}`, t, 10, "dim")))
-      .child(h_flex().w_full().gap(6).items_stretch()
-        .child(metric(t, "Checks", checks, checksDetail, checkTone))
-        .child(metric(t, "Review", review, reviewDetail, reviewTone))
-        .child(metric(t, "Comments", commentCount, data.commentsLoading || data.commentsError ? "" : commentDetail, open ? "accent" : "dim")))
       .when(Boolean(banner), el => el.child(banner)))
-    .child(checksSection(view, t, data)).child(reviewsSection(t, reviews)).child(commentsSection(view, t, data));
+    .child(checksSection(view, t, data, summary(pr, data.checks)))
+    .child(reviewsSection(t, reviewsOf(pr))).child(commentsSection(view, t, data));
 }
 
 const stat = (t, name, value, tone = "foreground") => h_flex().justify_between().gap(5).items_center()
@@ -233,7 +238,7 @@ const stat = (t, name, value, tone = "foreground") => h_flex().justify_between()
 function emptyBody(view, t, data) {
   return v_flex().w_full().px(12).py(11).gap(9)
     .child(v_flex().gap(3).child(copy(data.branch, t, 14, "foreground").font_semibold()).child(copy("No pull request for this branch yet.", t)))
-    .child(card(t).child(stat(t, data.mergeBase ? `Ahead of ${data.mergeBase}` : "Commits ahead", data.ahead === null ? "Unknown" : `↑${data.ahead}`, data.ahead > 0 ? "done" : "muted"))
+    .child(card(t).child(stat(t, data.mergeBase ? `Ahead of ${data.mergeBase}` : "Commits ahead", data.ahead === null ? "Unknown" : `↑${number(data.ahead)}`, data.ahead > 0 ? "done" : "muted"))
       .child(stat(t, "On GitHub", data.pushed ? "Pushed" : "Not pushed", data.pushed ? "done" : "working"))
       .when(data.dirty !== null, el => el.child(stat(t, "Uncommitted", count(data.dirty, "file")))))
     .child(button(t, "pr-create", view.busy ? "Opening GitHub…" : "Push and open a pull request", (_e, cx) => view.create?.(data, cx), { full: true, primary: true, enabled: !view.busy }))
@@ -249,21 +254,26 @@ function defaultBody(view, t, data) {
     .children(data.rows.map(row => card(t).id(`pr-list-${row.number}`).cursor_pointer().hover(s => s.bg(t.hover))
       .on_click((_e, cx) => view.openUrl?.(row.url, cx))
       .child(copy(`#${row.number} · ${row.title}`, t, 12, "foreground").truncate())
-      .child(copy(`${row.branch ?? ""} · ${row.failed} failing · ${row.running} running · ${row.passed} passed · ${REVIEW[row.reviewDecision]?.[0] ?? "Awaiting review"}`, t, 10))));
+      .child(h_flex().gap(6).items_center()
+        .child(copy(`${row.branch ?? ""} · ${REVIEW[row.reviewDecision]?.[0] ?? "Awaiting review"}`, t, 10).flex_1().truncate())
+        .when(row.total > 0, el => el.child(checkResult(t, row))))));
 }
 
 export function draw(view, t, item, cached) {
-  const data = item?.data, pr = data?.pr, stale = item?.error, number = pr?.number ?? cached?.number;
+  const data = item?.data, pr = data?.pr, stale = item?.error, prNumber = pr?.number ?? cached?.number;
   const [state, tone] = pr?.isDraft ? ["Draft", "muted"] : STATE[pr?.state ?? cached?.state] ?? [];
   const issue = stale ?? (data && messages[data.kind] ? data : null);
-  const footer = data?.kind === "pr" && pr.state === "OPEN" ? { checks: data.checks.filter(c => c.status === "failed"), comments: data.comments.filter(c => !c.resolved) } : null;
+  const footer = data?.kind === "pr" && pr.state === "OPEN" ? {
+    checks: data.checks.filter(c => c.status === "failed"),
+    comments: data.comments.filter(comment => reviewFeedback(pr, comment)),
+  } : null;
   const footerVisible = footer && (footer.checks.length || footer.comments.length);
   const body = data?.kind === "pr" ? prBody(view, t, data) : data?.kind === "empty" ? emptyBody(view, t, data) : data?.kind === "default" ? defaultBody(view, t, data) : null;
   const content = body ?? (!issue ? copy("Loading pull request…", t, 12).p(12) : null);
   return v_flex().id("pull-request").size_full().min_h(0).min_w(0).rounded(9).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground)
     .child(h_flex().h(38).flex_none().px(12).gap(6).items_center().border_b(1).border_color(t.border)
       .child(copy("Pull request", t, 13, "foreground").font_semibold())
-      .when(Boolean(number), el => el.child(copy(`#${number}`, t, 11, "dim")))
+      .when(Boolean(prNumber), el => el.child(copy(`#${prNumber}`, t, 11, "dim")))
       .when(Boolean(state), el => el.child(pill(t, state, tone)))
       .child(div().flex_1())
       .child(button(t, "pr-refresh", item?.loading ? "…" : "↻", (_e, cx) => { view.sync(cx, true); cx.notify(); }, { enabled: !item?.loading, hint: "Refresh pull request" }))

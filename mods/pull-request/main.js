@@ -1,7 +1,8 @@
 import { View } from "gpui-kit";
-import { agents, checking, exec, focused, hc, knownAgents, layout, notify, openOverlay, panes, run, setShared, shared, spaces, terminals, theme, window } from "herdr";
+import { EditorState } from "gpui-base";
+import { agents, checking, closeOverlay, exec, focused, hc, knownAgents, layout, notify, openOverlay, panes, props, run, setShared, shared, spaces, terminals, theme, window } from "herdr";
 import { backoff, commentSnapshot, createReader, failureLines, ghFailure, newComments, nextPoll, statusKey, summary } from "./data.mjs";
-import { draw, drawPicker, splitSend } from "./ui.js";
+import { draw, drawPicker, drawPromptPreview, splitSend } from "./ui.js";
 import { chooseAgent, idle, safePath, sendArgs, taskFor, webUrl, worktreeAgents } from "./actions.mjs";
 
 export function location() {
@@ -41,6 +42,12 @@ function seed(loc) {
 
 export default class PullRequest extends View {
   init(_props, cx) {
+    const prompt = props()?.promptPreview;
+    if (typeof prompt === "string") {
+      this.promptPreview = prompt;
+      this.promptEditor = EditorState.new({ value: prompt, readonly: true, soft_wrap: true, line_numbers: false, folding: false });
+      return;
+    }
     this.read = createReader(exec);
     this.entries = new Map();
     this.rate = new Map();
@@ -228,10 +235,42 @@ export default class PullRequest extends View {
       current.pr?.number === data.pr?.number && JSON.stringify(this.current.loc) === JSON.stringify(location());
   }
 
-  send(data, selection, pick, cx) {
-    if (!this.isCurrent(data)) return;
-    const task = taskFor(data, selection), { running, space } = this.targets(data);
+  preparePrompt(data, selection, cx) {
+    if (!this.isCurrent(data)) return null;
     this.menu = null;
+    const task = taskFor(this.current.data, selection);
+    if (!task) {
+      this.actionNote = "No open review feedback or failed checks to send";
+      cx.notify();
+    }
+    return task;
+  }
+
+  previewPrompt(data, selection, cx) {
+    const task = this.preparePrompt(data, selection, cx);
+    if (!task) return;
+    openOverlay({ mod: "pull-request", kind: "dialog", width: 640, height: 460, props: { promptPreview: task } });
+    cx.notify();
+  }
+
+  copyPreview(cx) {
+    cx.write_to_clipboard(this.promptPreview);
+    this.previewCopied = true;
+    cx.notify();
+  }
+
+  closePreview() {
+    closeOverlay(props().overlay);
+  }
+
+  close() {
+    this.promptEditor?.release();
+  }
+
+  send(data, selection, pick, cx) {
+    const task = this.preparePrompt(data, selection, cx);
+    if (!task) return;
+    const { running, space } = this.targets(data);
     if (!pick) {
       cx.write_to_clipboard(task);
       this.actionNote = "Prompt copied";
@@ -376,6 +415,7 @@ export default class PullRequest extends View {
   }
 
   render(cx) {
+    if (this.promptEditor) return drawPromptPreview(this, theme());
     this.sync(cx);
     const item = this.current;
     if (shown() && item?.loc.space) this.findHarnesses(item.loc.on, cx);

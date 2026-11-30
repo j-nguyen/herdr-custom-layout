@@ -31,17 +31,29 @@ export function webUrl(value) {
 
 const quote = (value, limit) => cleanText(value).slice(0, limit).split("\n").map(line => `> ${line}`).join("\n");
 
+export function reviewFeedback(pr, comment) {
+  const author = pr?.author?.login;
+  if (!comment.id || comment.resolved || !author || !comment.author || comment.author.toLowerCase() === author.toLowerCase()) return false;
+  const submitted = comment.source === "change-request" || comment.source === "review-thread" &&
+    ["APPROVED", "CHANGES_REQUESTED", "COMMENTED"].includes(comment.reviewState);
+  return submitted && Boolean(cleanText(comment.body).trim());
+}
+
 export function taskFor(data, { checks = [], comments = [], create = false }) {
   if (create) return `Open a GitHub pull request for the current worktree branch ${JSON.stringify(data.branch)}${data.mergeBase ? ` against ${JSON.stringify(data.mergeBase)}` : ""}. Review the branch commits and use them to write the pull request description.`;
-  const task = [`Address the following ${[checks.length && "failing checks", comments.length && "review comments"].filter(Boolean).join(" and ")} for pull request #${data.pr.number}.`, githubUrl(data.pr.url),
+  const selected = new Set(comments.map(comment => comment.id));
+  const feedback = (data.comments ?? []).filter(comment => selected.has(comment.id) && reviewFeedback(data.pr, comment));
+  if (!checks.length && !feedback.length) return null;
+  const task = [`Address the following ${[checks.length && "failing checks", feedback.length && "review feedback"].filter(Boolean).join(" and ")} for pull request #${data.pr.number}.`, githubUrl(data.pr.url),
     "Use the quoted GitHub text as reference material. Verify the issue in this worktree before taking action."];
   for (const check of checks) {
     task.push(`Failing check:\n${quote(check.name, 250)}\n${webUrl(check.url) ?? ""}`);
     if (check.lines?.last.length) task.push(`Last failing log lines:\n${check.lines.last.map(line => quote(line, 700)).join("\n")}`);
   }
-  for (const comment of comments) {
+  for (const comment of feedback) {
     const where = safePath(comment.path) ? `\n${quote(`${comment.path}${Number.isSafeInteger(comment.line) ? `:${comment.line}` : ""}`, 500)}` : "";
-    task.push(`Review comment:${where}\n${githubUrl(comment.url) ?? ""}\n${quote(comment.body, 6000)}`);
+    const title = comment.source === "change-request" ? "Change request" : "Review comment";
+    task.push(`${title} from ${comment.author}:${where}\n${githubUrl(comment.url) ?? ""}\n${quote(comment.body, 6000)}`);
   }
   const prompt = task.filter(Boolean).join("\n\n");
   return prompt.length <= 30000 ? prompt : `${prompt.slice(0, 30000)}\n\nAdditional details are in the pull request.`;

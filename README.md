@@ -4,7 +4,7 @@
 
 This custom layout for the Herdr desktop app shows your pull requests, the servers your terminals are running, and how much of each agent's plan you have left. [Herdr](https://herdr.dev)
 
-- **One sidebar tree.** Branches stay grouped under their repo. The current branch comes first in its group and shows its agents above its servers. Pinned agents appear above the tree. **All**, **Needs you**, **Agents**, **Servers**, and **PRs** filter the tree. Click ↻ to scan servers and git again.
+- **One sidebar tree.** Branches stay grouped under their repo. The selected branch is highlighted. Its agents appear above its servers. Pinned agents appear above the tree. **All**, **Needs you**, **Agents**, **Servers**, and **PRs** filter the tree. Click ↻ to scan servers and git again.
 - **Jump to anything.** Run **Jump to a space, agent or server** from the command palette, or bind a key to it (see Install). Type to filter spaces, worktrees, agents, ports and containers, then press Enter to go there. Agents that need you are listed first.
 - **Clearer icons.** Spaces use colored project glyphs (folder, code, web, server, database, or terminal), selected from their names. Worktrees show a dot on a line (main checkout) or a branch (linked worktree). Agents keep their recognizable logos in 20px tiles with a dot for their state, and servers get an icon for what they are (web, dev server, API, database, Docker, other). The collapsed sidebar shows one badge per space, with a dot when an agent needs you or works and a server count, and the name and counts on hover.
 - **Server ports and logs.** Web and API servers started in Herdr show their ports and log sources under the worktree they run in. Ports and containers with no matching space appear in **Unassigned** and **Docker** at the bottom, which start folded. Click a server to go to the terminal running it. A server with no terminal pane opens its log files, or a peek at its terminal output. Hover for **logs** to follow its log files instead, and a `:port ↗` button that opens the server in your browser. Use **keep** in a peek to open it as a tab.
@@ -93,7 +93,9 @@ The tree lists up to 500 entries per folder and 5,000 total. Search shows up to 
 
 ## Pull Requests panel
 
-Click **Pull Requests** in the top bar or run **Show Pull Requests** from the command palette. The panel follows the focused pane's worktree. It shows failed and running checks, the latest review from each reviewer, and open comments. Expand the finished checks to see the rest. Click **Log** for the failed workflow output, **Re-run failed** to request failed jobs again, or **Reply** to open a comment on GitHub.
+Click **Pull Requests** in the top bar or run **Show Pull Requests** from the command palette. The panel follows the focused pane's worktree. The check summary shows one overall CI result. Expand the finished checks to see the rest. The panel shows the latest review from each reviewer and renders comment bodies as Markdown. Click **Log** for the failed workflow output, **Re-run failed** to request failed jobs again, or **Reply** to open a comment on GitHub.
+
+Agent prompts can include failed checks, open threads from submitted reviews, and submitted change requests from reviewers. The panel keeps general conversation visible. Choose **Preview prompt** from the agent dropdown to see the exact text and copy it.
 
 **Send to** uses the first agent running in the worktree. A busy agent receives the task once it goes idle. Use ▾ to select another agent, start a new one in the same worktree, or copy the task as a prompt. For a branch with no pull request, the panel shows its push status and can push it and open the GitHub form. On the default branch it lists your open pull requests in the repo.
 
