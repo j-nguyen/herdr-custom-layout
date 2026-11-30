@@ -28,12 +28,13 @@ function label(tab, lead) {
 }
 
 const panelId = (id) => id === "changes" ? "pull-request" : id;
+const restorablePanel = (id) => panelId(id) === "pull-request" ? null : id;
 
 function savedPanels(raw) {
   try {
     const panels = JSON.parse(raw ?? "{}");
     if (panels && typeof panels === "object" && !Array.isArray(panels)) {
-      return Object.fromEntries(Object.entries(panels).map(([space, panel]) => [space, panelId(panel)]));
+      return Object.fromEntries(Object.entries(panels).map(([space, panel]) => [space, restorablePanel(panel)]));
     }
   } catch {
     // The store can be absent or malformed.
@@ -90,15 +91,14 @@ export default class Tabs extends View {
     run(e.delta.y > 0 ? "tab.prev" : "tab.next");
   }
 
-  // The side panel is remembered per space: switching shows that space's choice
-  // (closed if it never had one), and opening or closing it records it.
+  // Restore the saved panel for each space. Pull Requests opens on request.
   syncPanel(space, panel, body, enabled) {
     if (!space || !panel || this.migratingPanels) return;
     const now = panel.hidden ? null : body?.active ?? null;
     if (space.id !== this.space) {
       const first = this.space === undefined;
       this.space = space.id; this.pending = null;
-      if (!(first && !(space.id in this.panels))) {
+      if (!first || space.id in this.panels || now === "pull-request") {
         const stored = this.panels[space.id] ?? null, want = enabled.includes(stored) ? stored : null;
         if (want !== now) {
           this.pending = { want, until: Date.now() + 1000 };
@@ -113,8 +113,9 @@ export default class Tabs extends View {
       if (this.pending.want !== now && Date.now() < this.pending.until) return;
       this.pending = null;
     }
-    if (this.panels[space.id] === now) return;
-    this.panels[space.id] = now;
+    const remembered = restorablePanel(now);
+    if (this.panels[space.id] === remembered) return;
+    this.panels[space.id] = remembered;
     localStorage.setItem("panels", JSON.stringify(this.panels));
   }
 

@@ -102,13 +102,47 @@ test("the custom header keeps Files and toggles Pull Requests in the panel stack
   assert.deepEqual(native.calls, [select("pull-request"), show, hide]);
 });
 
-test("existing Changes selections restore Pull Requests and Files still restores per space", () => {
-  const { tabs } = setup(JSON.stringify({ worktree: "changes", other: "files" }));
+test("saved Pull Requests and Changes selections stay closed when entering a space", () => {
+  const { tabs } = setup(JSON.stringify({ worktree: "pull-request", legacy: "changes", other: "files" }));
   tabs.render();
-  assert.deepEqual(native.calls, [select("pull-request"), show]);
+  native.space = "legacy";
+  tabs.render();
+  assert.deepEqual(native.calls, []);
   native.space = "other";
   tabs.render();
-  assert.deepEqual(native.calls.slice(2), [select("files"), show]);
+  assert.deepEqual(native.calls, [select("files"), show]);
+});
+
+test("Pull Requests closes on a space switch and opens again on request", () => {
+  const { tabs, stored } = setup("{}");
+  const panel = find(native.layout, "panel");
+  const body = find(native.layout, "panel-body");
+  find(tabs.render(), "panel-pull-request").click();
+  assert.deepEqual(native.calls, [select("pull-request"), show]);
+  panel.hidden = false;
+  body.active = "pull-request";
+  tabs.render();
+  assert.equal(stored().worktree, null);
+
+  native.space = "other";
+  tabs.render();
+  assert.deepEqual(native.calls.slice(2), [hide]);
+  panel.hidden = true;
+  tabs.render();
+
+  native.space = "worktree";
+  const header = tabs.render();
+  assert.deepEqual(native.calls.slice(3), []);
+  find(header, "panel-pull-request").click();
+  assert.deepEqual(native.calls.slice(3), [select("pull-request"), show]);
+});
+
+test("a visible Pull Requests panel closes when the tab bar starts", () => {
+  const { tabs } = setup("{}");
+  find(native.layout, "panel").hidden = false;
+  find(native.layout, "panel-body").active = "pull-request";
+  tabs.render();
+  assert.deepEqual(native.calls, [hide]);
 });
 
 test("the clone imports only the shipped mod's panel choices on first load", async () => {
@@ -121,9 +155,9 @@ test("the clone imports only the shipped mod's panel choices on first load", asy
   });
   assert.equal(tasks.length, 1);
   await tasks[0];
-  assert.deepEqual(stored(), { worktree: "pull-request", other: "files", never: null });
+  assert.deepEqual(stored(), { worktree: null, other: "files", never: null });
   tabs.render();
-  assert.deepEqual(native.calls, [select("pull-request"), show]);
+  assert.deepEqual(native.calls, []);
 });
 
 test("a panel click during migration takes precedence over the shipped choice", async () => {

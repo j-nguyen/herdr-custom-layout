@@ -93,7 +93,7 @@ The tree lists up to 500 entries per folder and 5,000 total. Search shows up to 
 
 ## Pull Requests panel
 
-Click **Pull Requests** in the top bar or run **Show Pull Requests** from the command palette. The panel follows the focused pane's worktree. The check summary shows one overall CI result. Expand the finished checks to see the rest. The panel shows the latest review from each reviewer and renders comment bodies as Markdown. Click **Log** for the failed workflow output, **Re-run failed** to request failed jobs again, or **Reply** to open a comment on GitHub.
+Pull Requests starts closed when you enter a worktree. Open it from the top bar, the worktree's PR badge, or **Show Pull Requests** in the command palette. The panel follows the focused pane's worktree. The check summary shows one overall CI result. Expand the finished checks to see the rest. The panel shows the latest review from each reviewer and renders comment bodies as Markdown. Click **Log** for the failed workflow output, **Re-run failed** to request failed jobs again, or **Reply** to open a comment on GitHub.
 
 Agent prompts can include failed checks, open threads from submitted reviews, and submitted change requests from reviewers. The panel keeps general conversation visible. Choose **Preview prompt** from the agent dropdown to see the exact text and copy it.
 
