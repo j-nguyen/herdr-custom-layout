@@ -4,7 +4,7 @@
 
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { run, props, closeOverlay, theme, spaces, panes, terminals, exec, notify, shared, setShared } from "herdr";
+import { run, props, closeOverlay, openOverlay, theme, spaces, panes, terminals, exec, notify, shared, setShared } from "herdr";
 import { REMOVING_KEY, gitOver, lockOf, makeRunner, makeSerial, newJob, readRisk, repoOf, runRemoval, unionConsent } from "./removal.mjs";
 
 // Where a space is now: its first terminal's live folder, else where it was made.
@@ -124,31 +124,91 @@ export class Removals {
   }
 }
 
-// The right end of a row with a removal: what it is doing, or what went wrong with Retry / ×
-// (or, for risk found late, Remove anyway / Cancel).
-export function removalTail(t, job, removals) {
-  const button = (id, label, tip, onClick) => div().id(`rm-${id}-${job.id}`).flex_none().h(18).px(5).rounded(4)
-    .flex().items_center().text_size(11).text_color(t.muted).cursor_pointer().tooltip(tip)
-    .hover((s) => s.bg(t.hover).text_color(t.foreground))
-    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-    .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
-    .on_click((_e, cx) => { cx.stop_propagation(); onClick(); cx.notify(); })
-    .child(label);
-  if (job.phase === "error") {
-    return h_flex().flex_none().gap(2).items_center().text_size(11)
-      .child(div().max_w(150).truncate().text_color(t.blocked).tooltip(`${job.error ?? ""}\n\nTrash: ${job.trash}`).child((job.error ?? "").split("\n")[0] || "Failed"))
-      .child(button("retry", "Retry", "Try the failed step again", () => removals.retry(job)))
-      .child(button("dismiss", "×", `Forget this removal. Anything left is at ${job.trash}`, () => removals.cancel(job)));
-  }
-  if (job.phase === "confirm") {
-    return h_flex().flex_none().gap(2).items_center().text_size(11)
-      .child(div().max_w(150).truncate().text_color(t.blocked).tooltip(job.error ?? "").child((job.error ?? "").split(":")[0] || "Needs your OK"))
-      .child(button("anyway", "Remove anyway", "Remove it and lose these changes", () => removals.confirm(job)))
-      .child(button("cancel", "Cancel", "Keep the worktree", () => removals.cancel(job)));
+// The right end of a row with a removal: what it is doing, or, when it stopped (error, or risk found
+// after Enter), a short warning. Clicking the warning opens `RemovalPopup` at the pointer with the
+// full text and big buttons; a popup, not a modal, so the rest of the sidebar stays usable.
+export function removalTail(t, job) {
+  if (waiting(job)) {
+    const text = job.phase === "confirm" ? (job.error ?? "").split(":")[0] || "Needs your OK" : "Failed";
+    return h_flex().id(`rm-tail-${job.id}`).flex_none().max_w(170).gap(4).items_center().px(5).h(20).rounded(4)
+      .text_size(11).text_color(t.blocked).cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .tooltip("Click for details, Retry or Dismiss")
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => {
+        cx.stop_propagation();
+        openOverlay({ mod: "agents-servers", kind: "popup", at: "pointer", width: 380, height: 200, props: { removalJob: job.id } });
+      })
+      .child(svg("mods/agents-servers/alert.svg").size(11).flex_none())
+      .child(div().min_w(0).truncate().child(text));
   }
   return h_flex().flex_none().gap(5).items_center().text_size(11).text_color(t.dim)
     .child(svg("mods/agents-servers/loader.svg").size(12).flex_none().text_color(t.working).spin(900))
     .child(LABEL[job.phase] ?? "removing");
+}
+
+// Absolute paths in an error, as their last folder name: the popup is small and the folders are known.
+const shortPaths = (text) => text.replace(/(?:[A-Za-z]:)?(?:[\\/][^\s'"\\/:]+)+[\\/]?/g, (path) => path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path);
+
+// A stopped removal's details (props { removalJob: id }): the full error and the leftover folder, with
+// Retry / Dismiss (error) or Remove anyway / Cancel (risk found after Enter). Either button closes it at
+// once; the sidebar runs the job again in the background with the others.
+export class RemovalPopup {
+  constructor(cx) {
+    this.id = props().removalJob;
+    this.removals = new Removals(); // only its shared-state actions; the sidebar's copy runs jobs
+    this.handle = cx.focus_handle();
+    this.handle.focus();
+  }
+
+  job() {
+    return stored()[this.id];
+  }
+
+  close() {
+    closeOverlay(props().overlay);
+  }
+
+  act(primary) {
+    const job = this.job();
+    if (job) {
+      if (job.phase === "confirm") primary ? this.removals.confirm(job) : this.removals.cancel(job);
+      else if (job.phase === "error") primary ? this.removals.retry(job) : this.removals.cancel(job);
+    }
+    this.close();
+  }
+
+  render(cx) {
+    const t = theme();
+    const job = this.job();
+    const button = (id, label, primary, onClick) => div().id(id).flex_none().h(28).px(12).rounded(6)
+      .flex().items_center().text_size(12.5).cursor_pointer()
+      .when(primary, (el) => el.bg(t.accent).text_color(t.background).hover((s) => s.opacity(0.9)))
+      .when(!primary, (el) => el.border(1).border_color(t.input).text_color(t.foreground).hover((s) => s.bg(t.hover)))
+      .on_click(() => onClick())
+      .child(label);
+    const root = v_flex().id("removal-popup").track_focus(this.handle)
+      .on_key_down((e) => {
+        if (e.key === "escape") this.close();
+        else if (e.key === "enter") this.act(true);
+      })
+      .size_full().p(14).gap(8).bg(t.popover).text_size(12.5);
+    // It finished or was dismissed elsewhere meanwhile.
+    if (!job || !waiting(job)) return root.child(div().text_color(t.muted).child("This removal isn't waiting any more.")).child(div().flex_1())
+      .child(h_flex().justify_end().child(button("rm-close", "Close", true, () => this.close())));
+    const asking = job.phase === "confirm";
+    const what = job.name || job.branch || job.top;
+    return root
+      .child(div().flex_none().font_semibold().text_color(t.foreground).child(asking ? `Remove ${what} anyway?` : `Couldn't remove ${what}`))
+      // The message scrolls; the buttons below always show.
+      .child(v_flex().id("rm-error").flex_1().min_h(0).overflow_y_scroll().gap(6)
+        .child(div().text_color(t.blocked).child(shortPaths(job.error ?? "Failed")))
+        .when(!asking && job.failed === "deleting" && Boolean(job.trash), (el) => el.child(div().text_size(11).text_color(t.dim).truncate().tooltip(job.trash).child(`Leftover: ${job.trash}`))))
+      .child(h_flex().flex_none().justify_end().gap(8)
+        .child(button("rm-secondary", asking ? "Cancel" : "Dismiss", false, () => this.act(false)))
+        .child(button("rm-primary", asking ? "Remove anyway ↵" : "Retry ↵", true, () => this.act(true))));
+  }
 }
 
 // The confirm dialog (D3): reads what the shipped one read, then Enter stores a queued job and closes

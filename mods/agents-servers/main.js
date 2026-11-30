@@ -9,7 +9,7 @@ import { AutoTitle, AUTOTITLE_KEY, autotitleOn } from "./autotitle.js";
 import { SpaceGit, badge, gitTail } from "./spaces.js";
 import { buildTree, filterTree, agentOrder, summary, showsServers } from "./tree.js";
 import { Jump } from "./jump.js";
-import { Removals, RemoveDialog, removalTail, waiting } from "./removal.js";
+import { Removals, RemoveDialog, RemovalPopup, removalTail, waiting } from "./removal.js";
 import { slot, treeRow, branch, carry, tile, agentTile, pullRequestPill } from "./ui.js";
 import { commandSpace, createBackgroundReader, noticeFor, PullRequestPoll, statusFor } from "./pr.mjs";
 
@@ -98,6 +98,11 @@ export default class Agents extends View {
     // The confirm dialog of Remove worktree: it only queues the job, this sidebar's other copy runs it.
     if (props()?.removeWorktree) {
       this.dialog = new RemoveDialog(cx);
+      return;
+    }
+    // A stopped removal's details, from clicking its row's warning.
+    if (props()?.removalJob) {
+      this.dialog = new RemovalPopup(cx);
       return;
     }
     if (props()?.jump) {
@@ -456,7 +461,7 @@ export default class Agents extends View {
     const running = (job) => Boolean(job) && !waiting(job);
     const tail = (job) => {
       drawn.add(job.id);
-      return removalTail(t, job, this.removals);
+      return removalTail(t, job);
     };
     let list = agents();
     this.listed = new Map(list.map((a) => [a.address, a.status]));
