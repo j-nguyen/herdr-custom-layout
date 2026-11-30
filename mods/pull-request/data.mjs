@@ -107,6 +107,18 @@ export function statusKey(on, folder) {
   return on ? JSON.stringify([on, folder]) : folder;
 }
 
+const TEMPLATE_DIRS = ["", ".github/", "docs/"];
+export const TEMPLATE_PATHSPECS = TEMPLATE_DIRS.flatMap(dir => [`:(icase,glob)${dir}pull_request_template.md`, `:(icase,glob)${dir}pull_request_template/*.md`]);
+
+// GitHub's order: .github/, then the root, then docs/. A single default file wins over a PULL_REQUEST_TEMPLATE/ folder.
+export function prTemplates(stdout) {
+  const rank = (path) => {
+    const dir = [".github/", "", "docs/"].findIndex(prefix => path.toLowerCase().startsWith(`${prefix}pull_request_template`));
+    return dir * 2 + (/pull_request_template\.md$/i.test(path) ? 0 : 1);
+  };
+  return [...new Set(stdout.split("\0").filter(Boolean))].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+}
+
 export function createReader(exec) {
   const repos = new Map(), logins = new Map();
   return async function read(location) {
@@ -153,10 +165,11 @@ export function createReader(exec) {
       }
       const result = await gh(["pr", "view", "--json", PR_FIELDS]);
       if (noPullRequest(result)) {
-        const [configured, remote, dirty, push, fallback] = await Promise.all([
+        const [configured, remote, dirty, push, fallback, templates] = await Promise.all([
           git(["config", "--get", `branch.${branch}.gh-merge-base`]), git(["config", "--get", `branch.${branch}.remote`]),
           git(["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--no-renames"]),
           git(["config", "--get", `branch.${branch}.pushRemote`]), git(["config", "--get", "remote.pushDefault"]),
+          git(["ls-files", "-z", "--", ...TEMPLATE_PATHSPECS]),
         ]);
         const mergeBase = configured.stdout.trim() || defaultBranch;
         const pushRemote = [push.stdout.trim(), fallback.stdout.trim(), remote.stdout.trim(), "origin", ...remoteNames].find(name => remoteNames.includes(name));
@@ -170,7 +183,8 @@ export function createReader(exec) {
           }
         }
         return { ...base, kind: "empty", mergeBase, ahead, pushed: pushed.code === 0, remote: pushRemote,
-          dirty: dirty.code === 0 ? dirty.stdout.split("\0").filter(Boolean).length : null };
+          dirty: dirty.code === 0 ? dirty.stdout.split("\0").filter(Boolean).length : null,
+          templates: templates.code === 0 ? prTemplates(templates.stdout) : [] };
       }
       if (result.code !== 0) throw failed(result);
       const pr = JSON.parse(result.stdout);

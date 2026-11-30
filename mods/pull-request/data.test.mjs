@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { backoff, checksOf, commentSnapshot, commentsOf, createReader, failureLines, ghFailure, githubRemote, newComments, nextPoll, summary } from "./data.mjs";
+import { backoff, checksOf, commentSnapshot, commentsOf, createReader, prTemplates, failureLines, ghFailure, githubRemote, newComments, nextPoll, summary } from "./data.mjs";
 
 const success = (stdout = "") => ({ code: 0, stdout, stderr: "" });
 const failure = (stderr, code = 1) => ({ code, stdout: "", stderr });
@@ -24,6 +24,7 @@ function fixture({ remote = "git@github.com:fork/project.git", branch = "feature
       if (args[0] === "symbolic-ref") return success(`${branch}\n`);
       if (args[0] === "rev-list" && args.includes("^refs/remotes/origin/main")) return success("3\n");
       if (args.includes("status")) return success(" M work.js\0");
+      if (args[0] === "ls-files") return success("docs/pull_request_template.md\0.github/PULL_REQUEST_TEMPLATE.md\0");
       return failure("missing ref");
     }
     if (args[0] === "repo") return json({ owner: { login: "fork" }, name: "project", defaultBranchRef: { name: "main" } });
@@ -75,6 +76,7 @@ test("returns the PR before comment requests and keeps available comments if inl
 test("distinguishes missing PR, default branch, logged out, rate limit and non-GitHub remote", async () => {
   const empty = await fixture({ prResult: failure("no pull requests found for branch feature") }).read(loc);
   assert.deepEqual([empty.kind, empty.mergeBase, empty.ahead, empty.pushed, empty.dirty], ["empty", "main", 3, false, 1]);
+  assert.deepEqual(empty.templates, [".github/PULL_REQUEST_TEMPLATE.md", "docs/pull_request_template.md"]);
   assert.equal((await fixture({ branch: "main" }).read(loc)).kind, "default");
   assert.equal((await fixture({ remote: "https://github.com.evil.example/a/b" }).read(loc)).kind, "remote");
   assert.equal((await fixture({ prResult: failure("HTTP 401: Bad credentials") }).read(loc)).kind, "auth");
@@ -105,4 +107,12 @@ test("adds submitted change requests with bodies to the comment list", () => {
   const empty = { ...review, id: "empty", body: " " };
   const comments = commentsOf({}, [], [review, approved, empty]);
   assert.deepEqual(comments.map(c => [c.id, c.source, c.author]), [["review", "change-request", "reviewer"]]);
+});
+
+test("orders pull request templates the way GitHub picks them", () => {
+  const out = ["docs/pull_request_template.md", ".github/PULL_REQUEST_TEMPLATE/feature.md", "PULL_REQUEST_TEMPLATE.md",
+    ".github/PULL_REQUEST_TEMPLATE/bug.md", ".github/Pull_Request_Template.md", ""].join("\0");
+  assert.deepEqual(prTemplates(out), [".github/Pull_Request_Template.md", ".github/PULL_REQUEST_TEMPLATE/bug.md", ".github/PULL_REQUEST_TEMPLATE/feature.md",
+    "PULL_REQUEST_TEMPLATE.md", "docs/pull_request_template.md"]);
+  assert.deepEqual(prTemplates(""), []);
 });

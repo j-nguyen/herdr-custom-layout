@@ -3,7 +3,7 @@ import { EditorState } from "gpui-base";
 import { agents, checking, closeOverlay, exec, focused, hc, knownAgents, layout, notify, openOverlay, panes, props, run, setShared, shared, spaces, terminals, theme, window } from "herdr";
 import { backoff, commentSnapshot, createReader, failureLines, ghFailure, newComments, nextPoll, statusKey, summary } from "./data.mjs";
 import { draw, drawPicker, drawPromptPreview, splitSend } from "./ui.js";
-import { chooseAgent, idle, safePath, sendArgs, taskFor, webUrl, worktreeAgents } from "./actions.mjs";
+import { chooseAgent, createArgs, idle, safePath, sendArgs, taskFor, webUrl, worktreeAgents } from "./actions.mjs";
 
 export function location() {
   const f = focused(), space = spaces().find(s => s.id === f?.space) ?? spaces().find(s => s.active);
@@ -409,7 +409,7 @@ export default class PullRequest extends View {
       const head = checked(await exec("git", ["symbolic-ref", "-q", "--short", "HEAD"], opts));
       if (head.stdout.trim() !== data.branch) throw new Error("The current branch has changed. Refresh and try again.");
       checked(await exec("git", ["push", "-u", "--", data.remote, data.branch], opts));
-      checked(await exec("gh", ["pr", "create", "--fill", "--web"], opts));
+      checked(await exec("gh", createArgs(data), opts));
       return "Opened the pull request form";
     });
   }

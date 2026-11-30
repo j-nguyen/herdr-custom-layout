@@ -39,8 +39,25 @@ export function reviewFeedback(pr, comment) {
   return submitted && Boolean(cleanText(comment.body).trim());
 }
 
+function createTask(data) {
+  const templates = (data.templates ?? []).filter(safePath);
+  const task = [`Open a draft GitHub pull request for the current worktree branch ${JSON.stringify(data.branch)}${data.mergeBase ? ` against ${JSON.stringify(data.mergeBase)}` : ""}.`,
+    "Push the branch if it is not on GitHub yet. Review the branch commits and diff and use them to write the title and description."];
+  if (templates.length === 1) task.push(`This repository has a pull request template at ${JSON.stringify(templates[0])}. Fill it in: keep its headings, checklists and order, and remove only instructional comments.`);
+  else if (templates.length) task.push(`This repository has these pull request templates: ${templates.map(path => JSON.stringify(path)).join(", ")}. Choose the one that fits this change and fill it in: keep its headings, checklists and order, and remove only instructional comments.`);
+  task.push("Create it with `gh pr create --draft` and reply with the pull request URL.");
+  return task.join("\n\n");
+}
+
+// The browser form starts from the default template; with only a folder of templates GitHub needs the user to choose.
+export function createArgs(data) {
+  const template = (data.templates ?? []).find(path => safePath(path) && /pull_request_template\.md$/i.test(path)) ??
+    (data.templates?.length === 1 && safePath(data.templates[0]) ? data.templates[0] : null);
+  return ["pr", "create", "--fill", ...(template ? ["--body-file", template] : []), "--web"];
+}
+
 export function taskFor(data, { checks = [], comments = [], create = false }) {
-  if (create) return `Open a GitHub pull request for the current worktree branch ${JSON.stringify(data.branch)}${data.mergeBase ? ` against ${JSON.stringify(data.mergeBase)}` : ""}. Review the branch commits and use them to write the pull request description.`;
+  if (create) return createTask(data);
   const selected = new Set(comments.map(comment => comment.id));
   const feedback = (data.comments ?? []).filter(comment => selected.has(comment.id) && reviewFeedback(data.pr, comment));
   if (!checks.length && !feedback.length) return null;

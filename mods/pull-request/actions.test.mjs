@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { chooseAgent, idle, safePath, sendArgs, taskFor, webUrl, worktreeAgents } from "./actions.mjs";
+import { chooseAgent, createArgs, idle, safePath, sendArgs, taskFor, webUrl, worktreeAgents } from "./actions.mjs";
 
 test("only offers agents in the exact space, worktree and branch", () => {
   const codex = { key: "codex", name: "Codex" }, claude = { key: "claude", name: "Claude Code", installed: true };
@@ -49,4 +49,24 @@ test("uses only selected submitted review feedback from the current PR data", ()
   for (const comment of [discussion, resolved, draft, self]) assert.ok(!task.includes(comment.body));
   assert.equal(taskFor(data, { comments: [{ ...resolved, resolved: false }] }), null);
   assert.equal(taskFor(data, { comments: [discussion] }), null);
+});
+
+test("create prompt asks for a draft and names the repository's templates", () => {
+  const base = { branch: "feature", mergeBase: "main" };
+  const plain = taskFor({ ...base, templates: [] }, { create: true });
+  assert.match(plain, /draft GitHub pull request .*"feature" against "main"/);
+  assert.match(plain, /gh pr create --draft/);
+  assert.ok(!/template/i.test(plain));
+  assert.match(taskFor({ ...base, templates: [".github/pull_request_template.md"] }, { create: true }), /template at "\.github\/pull_request_template\.md"\. Fill it in/);
+  const many = taskFor({ ...base, templates: [".github/PULL_REQUEST_TEMPLATE/bug.md", ".github/PULL_REQUEST_TEMPLATE/feature.md", "../escape.md"] }, { create: true });
+  assert.match(many, /templates: "\.github\/PULL_REQUEST_TEMPLATE\/bug\.md", "\.github\/PULL_REQUEST_TEMPLATE\/feature\.md"\. Choose/);
+  assert.ok(!many.includes("escape"));
+});
+
+test("browser form starts from the default template when there is one", () => {
+  assert.deepEqual(createArgs({}), ["pr", "create", "--fill", "--web"]);
+  assert.deepEqual(createArgs({ templates: ["docs/PULL_REQUEST_TEMPLATE.md"] }), ["pr", "create", "--fill", "--body-file", "docs/PULL_REQUEST_TEMPLATE.md", "--web"]);
+  assert.deepEqual(createArgs({ templates: [".github/pull_request_template/a.md"] }), ["pr", "create", "--fill", "--body-file", ".github/pull_request_template/a.md", "--web"]);
+  assert.deepEqual(createArgs({ templates: [".github/pull_request_template/a.md", ".github/pull_request_template/b.md"] }), ["pr", "create", "--fill", "--web"]);
+  assert.deepEqual(createArgs({ templates: ["../x/pull_request_template.md"] }), ["pr", "create", "--fill", "--web"]);
 });

@@ -46,8 +46,10 @@ function spaceIcon(w) {
   if (/api|backend|server/.test(name)) return "server";
   if (/web|site|frontend|portfolio/.test(name)) return "globe";
   if (/data|database|storage/.test(name)) return "database";
-  if (/agent|bot|automation/.test(name)) return "terminal";
-  if (/app|demo|code|layout/.test(name)) return "code";
+  if (/agent|bot|automation|claude|ai\b|llm/.test(name)) return "sparkles";
+  if (/layout|theme|ui\b|design|sidebar/.test(name)) return "layout";
+  if (/cli|shell|script|dotfiles/.test(name)) return "terminal";
+  if (/app|demo|code/.test(name)) return "code";
   return "folder";
 }
 
@@ -70,7 +72,9 @@ export function badge(w, t, size = 22) {
 // and the name both start from their text's width and give way in proportion.
 export function gitTail(g, tree, name, t) {
   const raw = g.branch ?? "detached";
-  const same = (a) => a.toLowerCase() === name.toLowerCase();
+  // "Agent Setup" says the same as "agent-setup": only letters and digits count.
+  const key = (s) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const same = (a) => key(a) === key(name);
   const branch = same(raw) || raw === "master" || raw === "main" ? "" : raw;
   const repo = tree || same(g.name) ? "" : g.name;
   const where = [repo, branch].filter(Boolean).join(" · ");

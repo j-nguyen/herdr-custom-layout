@@ -240,7 +240,9 @@ function emptyBody(view, t, data) {
     .child(v_flex().gap(3).child(copy(data.branch, t, 14, "foreground").font_semibold()).child(copy("No pull request for this branch yet.", t)))
     .child(card(t).child(stat(t, data.mergeBase ? `Ahead of ${data.mergeBase}` : "Commits ahead", data.ahead === null ? "Unknown" : `↑${number(data.ahead)}`, data.ahead > 0 ? "done" : "muted"))
       .child(stat(t, "On GitHub", data.pushed ? "Pushed" : "Not pushed", data.pushed ? "done" : "working"))
-      .when(data.dirty !== null, el => el.child(stat(t, "Uncommitted", count(data.dirty, "file")))))
+      .when(data.dirty !== null, el => el.child(stat(t, "Uncommitted", count(data.dirty, "file"))))
+      .when(Array.isArray(data.templates), el => el.child(stat(t, "PR template", data.templates.length === 0 ? "None" :
+        data.templates.length === 1 ? data.templates[0].split("/").pop() : count(data.templates.length, "template"), data.templates.length ? "done" : "muted"))))
     .child(button(t, "pr-create", view.busy ? "Opening GitHub…" : "Push and open a pull request", (_e, cx) => view.create?.(data, cx), { full: true, primary: true, enabled: !view.busy }))
     .child(view.sendButton?.(t, data, "create", { create: true }, { full: true }))
     .when(view.menu?.id === "create", el => el.child(view.picker?.(t, data)));
