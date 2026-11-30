@@ -95,6 +95,8 @@ The tree lists up to 500 entries per folder and 5,000 total. Search shows up to 
 
 Pull Requests starts closed when you enter a worktree. Open it from the top bar, the worktree's PR badge, or **Show Pull Requests** in the command palette. The panel follows the focused pane's worktree. The check summary shows one overall CI result. Expand the finished checks to see the rest. The panel shows the latest review from each reviewer and renders comment bodies as Markdown. Click **Log** for the failed workflow output, **Re-run failed** to request failed jobs again, or **Reply** to open a comment on GitHub.
 
+When the PR is approved, all reported checks pass, and GitHub marks it ready, you can confirm a merge from the panel. It uses your GitHub merge method where the repository allows it. For a branch that requires a merge queue, use **Add to merge queue**. For an approved PR that is still waiting, use **Enable auto-merge** when GitHub offers it. The panel checks the PR again at confirmation and submits the request for the commit you reviewed.
+
 Agent prompts can include failed checks, open threads from submitted reviews, and submitted change requests from reviewers. The panel keeps general conversation visible. Choose **Preview prompt** from the agent dropdown to see the exact text and copy it.
 
 **Send to** uses the first agent running in the worktree. A busy agent receives the task once it goes idle. Use ▾ to select another agent, start a new one in the same worktree, or copy the task as a prompt. For a branch with no pull request, the panel shows its push status and can push it and open the GitHub form. On the default branch it lists your open pull requests in the repo.

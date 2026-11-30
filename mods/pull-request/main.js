@@ -1,9 +1,9 @@
 import { View } from "gpui-kit";
 import { EditorState } from "gpui-base";
 import { agents, checking, closeOverlay, exec, focused, hc, knownAgents, layout, notify, openOverlay, panes, props, run, setShared, shared, spaces, terminals, theme, window } from "herdr";
-import { backoff, commentSnapshot, createReader, failureLines, ghFailure, newComments, nextPoll, statusKey, summary } from "./data.mjs";
+import { backoff, cleanText, commentSnapshot, createReader, failureLines, ghFailure, newComments, nextPoll, readMergeState, statusKey, summary } from "./data.mjs";
 import { draw, drawPicker, drawPromptPreview, splitSend } from "./ui.js";
-import { chooseAgent, createArgs, idle, safePath, sendArgs, taskFor, webUrl, worktreeAgents } from "./actions.mjs";
+import { chooseAgent, createArgs, idle, mergeAction, mergeArgs, safePath, sendArgs, taskFor, webUrl, worktreeAgents } from "./actions.mjs";
 
 export function location() {
   const f = focused(), space = spaces().find(s => s.id === f?.space) ?? spaces().find(s => s.active);
@@ -77,6 +77,7 @@ export default class PullRequest extends View {
       this.viewing = item;
       this.current = item;
       this.menu = null;
+      this.mergeConfirmation = null;
       this.actionNote = null;
       this.resolved = false;
       this.showAllChecks = false;
@@ -90,7 +91,7 @@ export default class PullRequest extends View {
       if (!item.data) item.error = { kind: "rate" };
       return;
     }
-    if (!force && now < item.due) return;
+    if (!force && (this.busy || now < item.due)) return;
     item.loading = true;
     if (!item.data) item.error = null;
     cx.spawn(async (cx) => {
@@ -109,7 +110,7 @@ export default class PullRequest extends View {
           }
           if (loadComments) {
             const previous = item.data?.pr?.number === value.pr.number && item.data.repo === value.repo ? item.data : null;
-            item.data = { ...previous, ...value, comments: previous?.comments ?? [], commentsLoading: !previous };
+            item.data = { ...previous, ...value, merge: null, comments: previous?.comments ?? [], commentsLoading: !previous };
             item.error = null;
             cx.notify();
             Object.assign(value, await loadComments());
@@ -400,6 +401,29 @@ export default class PullRequest extends View {
       for (const id of ids) checked(await exec("gh", ["run", "rerun", id, "--repo", data.repo, "--failed"], { cwd: data.folder, on: data.on }));
       if (this.isCurrent(data)) this.sync(cx, true);
       return ids.length === 1 ? "Requested a rerun of failed jobs" : `Requested reruns of ${ids.length} workflows`;
+    });
+  }
+
+  merge(data, action, cx) {
+    if (this.busy || !shown() || !this.isCurrent(data) || this.current.loading || this.current.error ||
+      this.mergeConfirmation !== action.key || mergeAction(this.current.data)?.key !== action.key) return;
+    const item = this.current;
+    this.mergeConfirmation = null;
+    this.act(data, cx, async cx => {
+      try {
+        const fresh = await readMergeState(exec, data);
+        if (!shown() || !this.isCurrent(data) || mergeAction(fresh)?.key !== action.key) {
+          throw new Error("The pull request changed. Review its current status and try again.");
+        }
+        const opts = { cwd: data.folder, on: data.on, timeout: 20000 };
+        const result = checked(await exec("gh", mergeArgs(fresh, action), opts));
+        const request = { merge: "Merge requested", queue: "Merge queue requested", auto: "Auto-merge requested" };
+        return cleanText(result.stdout).trim() || `${request[action.kind]} for #${data.pr.number}`;
+      } finally {
+        item.data = { ...item.data, merge: null };
+        item.due = 0;
+        if (shown() && this.isCurrent(data)) this.sync(cx, true);
+      }
     });
   }
 

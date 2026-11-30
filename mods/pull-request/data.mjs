@@ -2,21 +2,56 @@ export const POLL = 60000;
 export const RUNNING_POLL = 15000;
 const MIN_BACKOFF = 300000;
 const MAX_BACKOFF = 3600000;
-const PR_FIELDS = "number,title,url,author,state,isDraft,headRefName,baseRefName,additions,deletions,changedFiles,updatedAt,reviewDecision,mergeStateStatus,latestReviews,reviewRequests,statusCheckRollup";
-const THREADS = `query($owner: String!, $name: String!, $number: Int!) {
+const MERGE_FIELDS = "number,url,state,isDraft,baseRefName,headRefOid,reviewDecision,mergeStateStatus,mergeable,statusCheckRollup,autoMergeRequest";
+const PR_FIELDS = `${MERGE_FIELDS},title,author,headRefName,additions,deletions,changedFiles,updatedAt,latestReviews,reviewRequests`;
+const pullRequestQuery = (fields) => `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
+    viewerPermission viewerDefaultMergeMethod squashMergeAllowed mergeCommitAllowed rebaseMergeAllowed
     pullRequest(number: $number) {
-      reviewThreads(first: 50) {
-        totalCount
-        nodes {
-          id isResolved path line
-          first: comments(first: 1) { nodes { author { login } body url pullRequestReview { state } } }
-          last: comments(last: 1) { totalCount nodes { author { login } createdAt } }
-        }
-      }
+      headRefOid baseRefName viewerCanEnableAutoMerge isMergeQueueEnabled isInMergeQueue
+      ${fields}
     }
   }
 }`;
+const THREADS = pullRequestQuery(`reviewThreads(first: 50) {
+  totalCount
+  nodes {
+    id isResolved path line
+    first: comments(first: 1) { nodes { author { login } body url pullRequestReview { state } } }
+    last: comments(last: 1) { totalCount nodes { author { login } createdAt } }
+  }
+}`);
+const MERGE_SETTINGS = pullRequestQuery("");
+const pullRequestQueryArgs = (query, owner, name, number) => ["api", "graphql", "--hostname", "github.com", "-f", `query=${query}`, "-F", `owner=${owner}`, "-F", `name=${name}`, "-F", `number=${number}`];
+
+function mergeSettings(repository, pr) {
+  const details = repository?.pullRequest;
+  if (!details || details.headRefOid !== pr.headRefOid || details.baseRefName !== pr.baseRefName) return null;
+  const allowed = { SQUASH: repository.squashMergeAllowed, MERGE: repository.mergeCommitAllowed, REBASE: repository.rebaseMergeAllowed };
+  return {
+    method: [repository.viewerDefaultMergeMethod, "SQUASH", "MERGE", "REBASE"].find(method => allowed[method] === true),
+    canMerge: ["ADMIN", "MAINTAIN", "WRITE"].includes(repository.viewerPermission),
+    canAuto: details.viewerCanEnableAutoMerge === true,
+    queue: details.isMergeQueueEnabled === true,
+    queued: details.isInMergeQueue === true,
+  };
+}
+
+export async function readMergeState(exec, data) {
+  const [owner, name] = data.repo.split("/");
+  const opts = { cwd: data.folder, on: data.on, timeout: 20000 };
+  const read = async (argv) => {
+    const result = await exec("gh", argv, opts);
+    if (result.code !== 0) throw failed(result);
+    return JSON.parse(result.stdout);
+  };
+  const number = data.pr.number;
+  const [pr, settings] = await Promise.all([
+    read(["pr", "view", String(number), "--repo", `github.com/${data.repo}`, "--json", MERGE_FIELDS]),
+    read(pullRequestQueryArgs(MERGE_SETTINGS, owner, name, number)),
+  ]);
+  return { ...data, pr, checks: checksOf(pr.statusCheckRollup), merge: mergeSettings(settings.data?.repository, pr) };
+}
 
 // Keep GitHub classification and check normalization in sync with agents-servers/pr.mjs.
 function githubRemotes(output) {
@@ -99,7 +134,7 @@ export function newComments(comments, previous, login) {
 
 export function nextPoll(data, delay) {
   if (delay) return delay;
-  const mergePending = data?.pr?.state === "OPEN" && data.pr.mergeStateStatus === "UNKNOWN";
+  const mergePending = data?.pr?.state === "OPEN" && (data.pr.mergeStateStatus === "UNKNOWN" || data.pr.autoMergeRequest || data.merge?.queued);
   return (mergePending || data?.checks?.some(c => c.status === "running") || data?.rows?.some(row => row.running)) ? RUNNING_POLL : POLL;
 }
 
@@ -200,14 +235,16 @@ export function createReader(exec) {
           return name;
         });
         const [inline, conversation, viewer] = await Promise.allSettled([
-          json(["api", "graphql", "-f", `query=${THREADS}`, "-F", `owner=${owner}`, "-F", `name=${name}`, "-F", `number=${pr.number}`]),
+          json(pullRequestQueryArgs(THREADS, owner, name, pr.number)),
           json(["pr", "view", String(pr.number), "--repo", prRepository, "--json", "comments"]), login,
         ]);
-        const threads = inline.value?.data?.repository?.pullRequest?.reviewThreads;
+        const repository = inline.value?.data?.repository;
+        const threads = repository?.pullRequest?.reviewThreads;
         const hasThreads = Array.isArray(threads?.nodes);
         const hasConversation = Array.isArray(conversation.value?.comments);
         return {
           comments: commentsOf(hasThreads ? threads : {}, hasConversation ? conversation.value.comments : [], pr.latestReviews),
+          merge: mergeSettings(repository, pr),
           commentsError: !hasThreads || !hasConversation,
           login: viewer.value,
           limited: hasThreads && threads.totalCount > threads.nodes.length,

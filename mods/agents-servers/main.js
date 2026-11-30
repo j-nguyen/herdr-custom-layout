@@ -594,6 +594,7 @@ export default class Agents extends View {
     const worktreeRow = (wt, marks) => {
       const on = wt.w.active;
       return treeRow(t, marks, ROW, slot(marks, ROW).id(`wt-${wt.w.id}`)
+        .gap(8)
         .cursor_pointer()
         .when(on, (el) => el.bg(t.selected))
         .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
@@ -603,10 +604,10 @@ export default class Agents extends View {
         .child(h_flex().flex_1().min_w(0).gap(8).items_center()
           .child(tile(t, wt.main ? "git-commit" : "git-branch", on ? t.foreground : t.muted))
           .child(div().min_w(0).truncate().text_size(12).text_color(t.foreground).child(wt.g.branch)))
-        .child(h_flex().flex_none().gap(5).text_size(11.5)
-          .when(wt.g.ahead > 0, (el) => el.child(div().text_color(t.ansi2).child(`↑${wt.g.ahead}`)))
-          .when(wt.g.behind > 0, (el) => el.child(div().text_color(t.ansi1).child(`↓${wt.g.behind}`))))
-        .when(Boolean(wt.pr?.number), el => el.child(pullRequestPill(t, wt.w.id, wt.pr, cx => this.openPullRequest(wt, cx)))));
+        .when(wt.g.ahead > 0 || wt.g.behind > 0 || Boolean(wt.pr?.number), el => el.child(h_flex().flex_none().gap(6).items_center().text_size(11.5)
+          .when(wt.g.ahead > 0, row => row.child(div().text_color(t.ansi2).child(`↑${wt.g.ahead}`)))
+          .when(wt.g.behind > 0, row => row.child(div().text_color(t.ansi1).child(`↓${wt.g.behind}`)))
+          .when(Boolean(wt.pr?.number), row => row.child(pullRequestPill(t, wt.w.id, wt.pr, cx => this.openPullRequest(wt, cx)))))));
     };
 
     // The counts of a folded space: what needs you, then agents and servers.

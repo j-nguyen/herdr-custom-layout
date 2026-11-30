@@ -23,6 +23,8 @@ const hooks = registerHooks({
 });
 const { default: PullRequest, location } = await import("./main.js");
 const { draw } = await import("./ui.js");
+const { mergeAction } = await import("./actions.mjs");
+const { checksOf } = await import("./data.mjs");
 hooks.deregister();
 after(() => { delete globalThis[Symbol.for(symbol)]; delete globalThis.localStorage; });
 
@@ -72,6 +74,89 @@ function pullRequest(f) {
   f.view.current.data = data;
   return { data, check };
 }
+
+function readyPullRequest(f, { queue = false, auto = false } = {}) {
+  const { data } = pullRequest(f);
+  Object.assign(data.pr, {
+    state: "OPEN", isDraft: false, reviewDecision: "APPROVED", mergeable: "MERGEABLE", baseRefName: "main",
+    headRefOid: "a".repeat(40), mergeStateStatus: auto ? "BLOCKED" : "CLEAN",
+    statusCheckRollup: auto ? [{ state: "PENDING" }] : [{ state: "SUCCESS" }],
+  });
+  data.merge = { method: "SQUASH", canMerge: true, canAuto: auto, queue, queued: false };
+  data.checks = checksOf(data.pr.statusCheckRollup);
+  data.comments = [];
+  return data;
+}
+
+const mergeSettings = (data, pr) => ({ data: { repository: {
+  viewerPermission: "WRITE", viewerDefaultMergeMethod: "SQUASH", squashMergeAllowed: true,
+  pullRequest: { headRefOid: pr.headRefOid, baseRefName: pr.baseRefName, isMergeQueueEnabled: data.merge.queue,
+    isInMergeQueue: data.merge.queued, viewerCanEnableAutoMerge: data.merge.canAuto },
+} } });
+
+test("offers a merge only for an approved PR with passing checks and a clean merge state", () => {
+  const data = readyPullRequest(fixture());
+  assert.equal(mergeAction(data).kind, "merge");
+  for (const update of [{ state: "CLOSED" }, { isDraft: true }, { reviewDecision: "REVIEW_REQUIRED" },
+    { mergeable: "CONFLICTING" }, { mergeStateStatus: "BLOCKED" }, { mergeStateStatus: "UNKNOWN" }, { autoMergeRequest: {} }]) {
+    assert.equal(mergeAction({ ...data, pr: { ...data.pr, ...update } }), null);
+  }
+  for (const status of ["failed", "running", "other"]) {
+    assert.equal(mergeAction({ ...data, checks: [{ status }] }), null);
+  }
+  for (const update of [{ queued: true }, { canMerge: false }, { method: undefined }]) {
+    assert.equal(mergeAction({ ...data, merge: { ...data.merge, ...update } }), null);
+  }
+});
+
+for (const [kind, options, flags] of [
+  ["merge", {}, ["--squash"]],
+  ["queue", { queue: true }, []],
+  ["auto", { auto: true }, ["--squash", "--auto"]],
+]) {
+  test(`confirms and submits ${kind} for the reviewed commit from the correct worktree`, async () => {
+    const f = fixture();
+    const data = readyPullRequest(f, options);
+    const action = mergeAction(data);
+    assert.equal(action.kind, kind);
+    let refreshed;
+    f.view.sync = (_cx, force) => { refreshed = force; };
+    f.state.gh = async argv => ok(argv[0] === "api" ? JSON.stringify(mergeSettings(data, data.pr))
+      : argv[1] === "view" ? JSON.stringify(data.pr) : "GitHub accepted the request\n");
+
+    f.view.merge(data, action, f.cx);
+    assert.deepEqual(f.outputs.calls, []);
+
+    f.view.mergeConfirmation = action.key;
+    f.view.merge(data, action, f.cx);
+    f.view.merge(data, action, f.cx);
+    await f.flush();
+    assert.equal(f.outputs.calls.length, 3);
+    const [command, argv, opts] = f.outputs.calls.at(-1);
+    assert.equal(command, "gh");
+    assert.deepEqual(argv, ["pr", "merge", "14", "--repo", "github.com/owner/repo", "--match-head-commit", data.pr.headRefOid, ...flags]);
+    assert.deepEqual(opts, { cwd: data.folder, on: data.on, timeout: 20000 });
+    assert.equal(f.view.actionNote, "GitHub accepted the request");
+    assert.equal(refreshed, true);
+  });
+}
+
+test("confirmation cannot merge after a head, base or readiness change", async () => {
+  for (const update of [{ headRefOid: "b".repeat(40) }, { baseRefName: "release" }, { reviewDecision: "CHANGES_REQUESTED" },
+    { statusCheckRollup: [{ state: "FAILURE" }] }]) {
+    const f = fixture();
+    const data = readyPullRequest(f);
+    const action = mergeAction(data);
+    const changed = { ...data.pr, ...update };
+    f.view.sync = () => {};
+    f.view.mergeConfirmation = action.key;
+    f.state.gh = async argv => ok(JSON.stringify(argv[0] === "api" ? mergeSettings(data, changed) : changed));
+    f.view.merge(data, action, f.cx);
+    await f.flush();
+    assert.equal(f.outputs.calls.length, 2);
+    assert.match(f.view.actionNote, /pull request changed/);
+  }
+});
 
 test("busy worktree agent receives exactly one queued prompt when idle", async () => {
   const f = fixture();
@@ -176,7 +261,8 @@ test("previews the exact copyable prompt without queuing an agent", () => {
 });
 
 test("renders clean, merged and rate-limited pull requests without empty children", () => {
-  const { view } = fixture();
+  const f = fixture();
+  const { view } = f;
   const rendered = [];
   const markdown = [];
   const ids = [];
@@ -232,6 +318,25 @@ test("renders clean, merged and rate-limited pull requests without empty childre
   assert.equal(rendered.filter(text => text === "1 of 2 failed").length, 1);
   draw(view, theme, { error: { kind: "rate" } });
   assert.ok(rendered.some(text => text.includes("rate limited")));
+
+  const ready = readyPullRequest(f, { queue: true });
+  draw(view, theme, { data: ready });
+  assert.ok(rendered.includes("Add to merge queue"));
+  view.mergeConfirmation = mergeAction(ready).key;
+  draw(view, theme, { data: ready });
+  assert.ok(rendered.includes("GitHub will queue #14 into main."));
+  assert.ok(ids.includes("pr-merge-confirm"));
+  assert.ok(ids.includes("pr-merge-cancel"));
+  const oldButtons = ids.length;
+  draw(view, theme, { data: ready, error: { kind: "rate" } });
+  assert.ok(!ids.slice(oldButtons).some(id => id.startsWith("pr-merge")));
+
+  const waiting = readyPullRequest(f, { auto: true });
+  draw(view, theme, { data: waiting });
+  assert.ok(rendered.includes("Enable auto-merge"));
+  waiting.pr.autoMergeRequest = {};
+  draw(view, theme, { data: waiting });
+  assert.ok(rendered.includes("Auto-merge enabled"));
 });
 
 for (const status of ["idle", "working"]) {

@@ -77,3 +77,26 @@ export function taskFor(data, { checks = [], comments = [], create = false }) {
 }
 
 export const sendArgs = (address, task) => ["send", "--json", "--if", "idle", "--", address, task];
+
+export function mergeAction({ pr, merge, checks, repo }) {
+  if (!pr || !merge || pr.state !== "OPEN" || pr.isDraft || pr.reviewDecision !== "APPROVED" ||
+    pr.mergeable !== "MERGEABLE" || pr.autoMergeRequest || merge.queued) return null;
+  if (!/^[a-z\d-]+\/[a-z\d_.-]+$/i.test(repo ?? "") || !Number.isSafeInteger(pr.number) || pr.number <= 0 ||
+    !/^[a-f\d]{40}$/i.test(pr.headRefOid ?? "") || !pr.baseRefName) return null;
+  if (pr.url?.toLowerCase() !== `https://github.com/${repo.toLowerCase()}/pull/${pr.number}`) return null;
+  const method = merge.queue ? null : merge.method;
+  if (!merge.queue && !["SQUASH", "MERGE", "REBASE"].includes(method)) return null;
+
+  const ready = pr.mergeStateStatus === "CLEAN" && Array.isArray(pr.statusCheckRollup) && checks.every(c => c.status === "passed");
+  if (!(ready ? merge.canMerge : merge.canAuto)) return null;
+  const kind = ready ? (merge.queue ? "queue" : "merge") : "auto";
+  const key = JSON.stringify([repo, pr.number, pr.headRefOid, pr.baseRefName, kind, method]);
+  return { kind, method, key };
+}
+
+export function mergeArgs(data, action) {
+  const argv = ["pr", "merge", String(data.pr.number), "--repo", `github.com/${data.repo}`, "--match-head-commit", data.pr.headRefOid];
+  if (action.method) argv.push(`--${action.method.toLowerCase()}`);
+  if (action.kind === "auto") argv.push("--auto");
+  return argv;
+}
