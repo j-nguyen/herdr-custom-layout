@@ -1,3 +1,7 @@
 {
-  "place": "none"
+  "place": "none",
+  "palette": [
+    { "title": "Show Tickets", "command": "tab.new", "args": { "name": "Tickets", "mod": "pull-request", "props": { "view": "board" } }, "words": "board issues work todo" },
+    { "title": "Integrations: trackers, hosts and prompts", "command": "tab.new", "args": { "name": "Integrations", "mod": "pull-request", "props": { "view": "settings" } }, "words": "settings github gitlab tracker prompt template" }
+  ]
 }

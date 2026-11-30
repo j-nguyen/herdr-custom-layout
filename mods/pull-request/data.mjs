@@ -17,7 +17,7 @@ const THREADS = pullRequestQuery(`reviewThreads(first: 50) {
   totalCount
   nodes {
     id isResolved path line
-    first: comments(first: 1) { nodes { author { login } body url pullRequestReview { state } } }
+    first: comments(first: 1) { nodes { author { login __typename } body url pullRequestReview { state } } }
     last: comments(last: 1) { totalCount nodes { author { login } createdAt } }
   }
 }`);
@@ -111,14 +111,14 @@ export function commentsOf(threads, conversation, reviews = []) {
     const first = thread.first?.nodes?.[0], last = thread.last?.nodes?.[0];
     return first ? [{ id: thread.id, source: "review-thread", reviewState: first.pullRequestReview?.state,
       resolved: thread.isResolved, path: thread.path, line: thread.line,
-      author: first.author?.login, body: first.body, url: first.url,
+      author: first.author?.login, bot: first.author?.__typename === "Bot", body: first.body, url: first.url,
       replyAuthor: last?.author?.login, count: thread.last?.totalCount ?? 1, createdAt: last?.createdAt }] : [];
   });
   const changes = (reviews ?? []).filter(review => review.state === "CHANGES_REQUESTED" && review.body?.trim())
-    .map(review => ({ id: review.id, source: "change-request", author: review.author?.login, replyAuthor: review.author?.login,
+    .map(review => ({ id: review.id, source: "change-request", author: review.author?.login, bot: review.author?.is_bot === true, replyAuthor: review.author?.login,
       body: review.body, url: review.url, count: 1, createdAt: review.submittedAt }));
   const discussion = (conversation ?? []).map(c => ({ id: c.id ?? c.url, source: "conversation",
-    author: c.author?.login, replyAuthor: c.author?.login, body: c.body, url: c.url, count: 1, createdAt: c.createdAt }));
+    author: c.author?.login, bot: c.author?.is_bot === true, replyAuthor: c.author?.login, body: c.body, url: c.url, count: 1, createdAt: c.createdAt }));
   return [...inline, ...changes, ...discussion];
 }
 
@@ -173,7 +173,7 @@ export function createReader(exec) {
     if (!remoteNames.length) return { kind: "remote", folder };
     const branch = head.stdout.trim();
     if (!branch) return { kind: "branch", folder };
-    const base = { folder, on, branch };
+    const base = { folder, on, branch, commonDir: common.code === 0 ? common.stdout.trim() : folder };
     const gh = async (argv) => {
       try { return await exec("gh", argv, args); }
       catch (e) {

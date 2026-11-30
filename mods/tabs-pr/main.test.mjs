@@ -33,7 +33,7 @@ const mocks = {
     readTextFile: path => native.read(path),
     layout: () => native.layout,
     shared: key => native.shared[key],
-    spaces: () => [{ id: native.space, active: true }],
+    spaces: () => [{ id: native.space, active: true, ...native.tabs ? { tabs: native.tabs } : {} }],
     panes: () => [],
     run: (cmd, args) => native.calls.push([cmd, args]),
     openOverlay: () => {},
@@ -89,7 +89,7 @@ test("the custom header keeps Files and toggles Pull Requests in the panel stack
   const { tabs } = setup("{}");
   native.shared["workspace.panels"] = ["files", "changes"];
   assert.equal(find(native.layout, "tabs").content.mod, "tabs-pr");
-  assert.deepEqual(find(native.layout, "panel-body").children.map(child => child.id), ["files", "pull-request"]);
+  assert.deepEqual(find(native.layout, "panel-body").children.map(child => child.id), ["files", "pull-request", "ticket", "automations"]);
   const header = tabs.render();
   assert.ok(find(header, "panel-files"));
   assert.equal(find(header, "panel-changes"), undefined);
@@ -184,4 +184,32 @@ test("the importer keeps clone state written by another view while it was readin
   tabs.render();
   assert.deepEqual(stored(), { worktree: "files" });
   assert.deepEqual(native.calls, [select("files"), show]);
+});
+
+test("the Automations button shows its panel in the right stack", () => {
+  const { tabs } = setup("{}");
+  assert.deepEqual(find(native.layout, "panel-body").children.map(child => child.id), ["files", "pull-request", "ticket", "automations"]);
+  find(tabs.render(), "panel-automations").click();
+  assert.deepEqual(native.calls, [select("automations"), show]);
+  assert.equal(find(native.layout, "status").children.find(child => child.id === "scheduler").content.props.view, "scheduler");
+});
+
+test("a layout without the Automations panel gets no Automations button", () => {
+  const { tabs } = setup("{}");
+  const body = find(native.layout, "panel-body");
+  body.children = body.children.filter(child => child.id !== "automations");
+  assert.equal(find(tabs.render(), "panel-automations"), undefined);
+  assert.ok(find(tabs.render(), "panel-files"));
+});
+
+test("the Tickets button opens the board in its own tab, or goes to the one already open", () => {
+  const { tabs } = setup("{}");
+  find(tabs.render(), "open-tickets").click();
+  assert.deepEqual(native.calls, [["tab.new", { name: "Tickets", mod: "pull-request", props: { view: "board" } }]]);
+  native.tabs = [{ id: "t1", name: "shell" }, { id: "t7", name: "Tickets" }];
+  native.calls = [];
+  try {
+    find(tabs.render(), "open-tickets").click();
+    assert.deepEqual(native.calls, [["tab.select", { id: "t7" }]]);
+  } finally { delete native.tabs; }
 });

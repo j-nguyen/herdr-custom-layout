@@ -15,6 +15,9 @@ This custom layout for the Herdr desktop app shows your pull requests, the serve
 - **Open files in your editor.** In a preview, **Open in <editor>** opens the file at the line you clicked in the last editor you used. ▾ opens the same menu as right-clicking a file or folder. Review comments in Pull Requests use that menu to open the commented line. The editor opens the file in its project's window. Local editor actions are available on macOS and Linux.
 - **Worktree removal in the background.** Right-click a worktree and choose **Remove worktree**. One confirm, the dialog closes at once, and the worktree's row shows what is happening (`checking`, `closing terminals`, `removing`, `cleaning up`) while it goes. Several can run at once. A failure shows a short warning on the row; click it for a popup (not a modal, so the sidebar stays usable) with the full error, the leftover folder, and **Retry** / **Dismiss**. Retry closes it and runs again in the background with the others. The dialog warns about uncommitted changes and unpushed submodule commits. Ones that appear after you confirm stop the removal before anything closes and show a warning on its row; click it for **Remove anyway** / **Cancel**. Needs the `menu-worktree` mod (see Install).
 - **Pull Requests.** Open a worktree's pull request from the top bar or its sidebar badge. See checks, latest reviews, and open comments, then send a failing log or a review comment to an agent in that worktree. See [Pull Requests panel](#pull-requests-panel).
+- **Tickets.** A **Tickets** tab shows your tracker's tickets as a board (To do, In progress, In review, Done, Untracked) built from your branches and pull or merge requests. **Start** makes a worktree and a space for a ticket and hands it to an agent. A card opens the **Ticket** panel with the PR, a fix button, and merge. See [Tickets and Integrations](#tickets-and-integrations).
+- **GitLab merge requests.** The Pull Requests panel also works for GitLab (through `glab`), and every prompt it builds can be edited in **Integrations**.
+- **Automations.** Run a prompt for an agent, or a command, on a cron schedule or by hand, with a run history. See [Automations](#automations).
 - **Desktop notifications for agents.** When Herdr loses focus, macOS and Linux can show a desktop notification when an agent finishes or needs your input. Click it to go to the agent. macOS also brings Herdr to the front. PR updates, stopped dev servers, and other notices appear in Herdr. Agent alerts also appear in Herdr when it is focused or a desktop notifier is unavailable.
 - **Server stopped notices.** A server or Compose service that disappears from two scans in a row (about 8 seconds) posts a notification, unless you are looking at its terminal. A restart that brings it back within that time is not reported.
 - **Based on Herdr's main layout.** The spaces and agents lists become one tree with icon badges. The status bar adds plan usage. The right panel has Files and Pull Requests.
@@ -47,11 +50,11 @@ herdr-app check ~/.config/herdr-app/mods/desktop-toast
 herdr-app do layout.switch --name main-custom
 ```
 
-Install GitHub CLI (`gh`) and run `gh auth login` on each machine whose GitHub worktrees you want to monitor. The mods use the CLI's existing login and store no token.
+Install GitHub CLI (`gh`) and run `gh auth login` on each machine whose GitHub worktrees you want to monitor. The mods use the CLI's existing login and store no token. For GitLab, install `glab` and run `glab auth login` (add `--hostname` for a self-hosted server). Only the tools for the hosts you use are needed.
 
 For desktop notices on macOS, install `terminal-notifier` with `brew install terminal-notifier` and allow its notifications in System Settings. On Linux, install `notify-send` from libnotify 0.7.9 or newer. The desktop's notification server must support actions for **Open** to work, and Herdr must remain open to navigate when you click.
 
-`main-custom` is Herdr's own `main` layout (0.1.15) with one `agents-servers` block in the sidebar, Files and Pull Requests in the right panel, `tabs-pr` in the top bar, `status-usage` in the status bar, and `"toast": "desktop-toast"` on the root. The optional `spaces-icons` and `changes-open` mods are available for your own layouts. `ctrl-shift-l` switches back to any other layout.
+`main-custom` is Herdr's own `main` layout (0.1.15) with one `agents-servers` block in the sidebar, Files, Pull Requests, Ticket and Automations in the right panel, `tabs-pr` in the top bar, `status-usage` and the automations scheduler chip in the status bar, and `"toast": "desktop-toast"` on the root. The optional `spaces-icons` and `changes-open` mods are available for your own layouts. `ctrl-shift-l` switches back to any other layout.
 
 To open Jump with a key, add it to `global` in `~/.config/herdr-app/keys.json`, for example `"ctrl-shift-j": "agents-servers.jump"`.
 
@@ -68,7 +71,15 @@ In a layout of your own, replace the spaces and agents blocks with one `agents-s
 { "id": "pull-request", "type": "block", "content": { "mod": "pull-request" } }
 ```
 
-The editor menu needs `open-with`. For the Pull Requests button, use `tabs-pr` for the tab bar and put the `pull-request` block in a `panel-body` stack under `panel`. For desktop notifications, link `desktop-toast` and set `"toast": "desktop-toast"` on the layout's root.
+The editor menu needs `open-with`. For the Pull Requests button, use `tabs-pr` for the tab bar and put the `pull-request` block in a `panel-body` stack under `panel`. The Ticket and Automations panels are two more children of that stack, and schedules run from one extra block in the status bar:
+
+```json
+{ "id": "ticket", "type": "block", "content": { "mod": "pull-request", "props": { "view": "ticket" } } }
+{ "id": "automations", "type": "block", "content": { "mod": "pull-request", "props": { "view": "automations" } } }
+{ "id": "scheduler", "type": "block", "size": { "px": 130 }, "content": { "mod": "pull-request", "props": { "view": "scheduler" } } }
+```
+
+Without the `scheduler` block schedules never fire (the Automations panel warns about it); runs by hand also need it, because the scheduler is the only copy that starts runs. Use one `scheduler` block per layout. For desktop notifications, link `desktop-toast` and set `"toast": "desktop-toast"` on the layout's root.
 
 Each works without the others.
 
@@ -93,6 +104,26 @@ With the Files panel focused:
 Click a line in the preview before opening it in an editor; scrolling alone does not select a line. The ▾ menu changes the preferred editor and offers the default app, containing folder and **Copy path**. If no editor is found, the main button says **No editor found** and the menu remains available. Local editor actions are available on macOS and Linux only, for files on this computer.
 
 The tree lists up to 500 entries per folder and 5,000 total. Search shows up to 500 matches from loaded folders and an index of up to 200,000 paths. On local Windows it searches loaded folders only. Text previews display up to 400,000 characters and mark truncation; the line count describes the full text. Binary or unreadable files show a message instead of a text preview.
+
+## Tickets and Integrations
+
+Everything below is personal: it lives in one folder, `<Herdr app home>/data/pull-request-integrations/`, and nothing is written into a repository. No token is stored anywhere. Sign in with the command-line tool of each service (`gh auth login`, `glab auth login`) or with your own script.
+
+**Integrations** (the ⚙ on the board, **Integrations** in the command palette, or **Edit template ›** in a prompt preview) opens as a tab. Changes save themselves.
+
+- **Connections:** GitHub, GitLab (including self-hosted), a local folder of `KEY.md` files, or a custom command. A custom command is a program (no shell) that answers `list --scope mine|team` with a JSON array of `{ key, title, status, url, assignee }`, `get KEY`, `move KEY STATUS`, and optionally `create --title T --body B`. Exit code 0 means success. Each connection can be a code host, a tracker, or both. **Check sign-in** and **Sign in…** use the CLI.
+- **Repos:** the code host is detected from the remote, and you can pick which trackers a repo uses. **Off** turns pull request features off for a repo.
+- **Status mapping:** which tracker statuses count as To do, In progress, In review and Done, which status to move a ticket to when you start it, when its PR opens, and when it merges, and whether Herdr writes those moves back (once per ticket).
+- **Branch & PR:** the branch name template (`{key}-{slug}`), the base branch, the default agent and the PR footer. When a branch is linked to a ticket, the prompt that asks an agent to open the PR also asks it to end the description with the footer (`{key}` filled in). Herdr itself never posts to GitHub or GitLab.
+- **Prompts:** the wording for fixing checks and review feedback, opening a pull request, and starting a ticket. Use `{{name}}` to place a value. Text that comes from a tracker or host is always quoted and length-limited. Edit it for all repos or one repo, reset it to the built-in wording, and add a prefix per agent. **Preview prompt** in the agent menu now opens an editor: the change applies to that send only, **Reset** restores the generated text, and **View sent prompt** shows the last prompts sent for a pull request.
+
+The **Tickets** tab (top bar, or **Show Tickets**) shows a board for the focused repo. It refreshes every two minutes and backs off after a rate limit. A ticket lands in In progress when a branch name contains its key (or you linked it), and in In review when that branch has an open PR or MR. **Start** (on a To do card) creates a worktree and branch from the base you choose, opens a space with the agent you pick and the ticket in its first message, then moves and assigns the ticket in the tracker. If a tracker step fails, the worktree and agent stay and only that step is reported. Untracked branches and PRs offer **Link ticket…** (search the tickets that have no branch) and **Create from PR**. Without a tracker that can create tickets, the board shows **Open tracker ↗** instead of **＋ New**.
+
+A card click opens the **Ticket** panel: its PR or MR, **Ask … to fix** for failing checks and comments (the prompt includes the ticket), and a merge with options to delete the branch, move the ticket to Done, and remove the worktree afterwards.
+
+## Automations
+
+The Automations panel (top bar) lists automations. Each one runs a **prompt** for an agent or a **command**, by hand or on a five-field cron schedule in local time (`*`, lists, ranges, steps, weekday 0 or 7 for Sunday). Where it runs: the repo, a worktree by branch, or a fresh worktree from a base branch. A prompt goes to the idle agent already in that worktree, or starts one in a new tab. A command runs in a tab of its own named after the automation, however long it takes; its log (the last 200 lines) is kept with the history of the last 50 runs. If a run is still going when the next is due, it is skipped or queued, as you chose. Schedules only fire while Herdr is open. Runs that fell due while it was closed are offered once, as **Run now** or **Skip**, and never run on their own. The status-bar chip shows how many are scheduled, running or missed.
 
 ## Pull Requests panel
 

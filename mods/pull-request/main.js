@@ -1,9 +1,29 @@
 import { View } from "gpui-kit";
-import { EditorState } from "gpui-base";
-import { agents, checking, closeOverlay, exec, focused, hc, knownAgents, layout, notify, openOverlay, panes, props, run, setShared, shared, spaces, terminals, theme, window } from "herdr";
-import { backoff, cleanText, commentSnapshot, createReader, failureLines, ghFailure, newComments, nextPoll, readMergeState, statusKey, summary } from "./data.mjs";
-import { draw, drawPicker, drawPromptPreview, splitSend } from "./ui.js";
-import { chooseAgent, createArgs, idle, mergeAction, mergeArgs, safePath, sendArgs, taskFor, webUrl, worktreeAgents } from "./actions.mjs";
+import { EditorState, InputState } from "gpui-base";
+import { agents, appHome, checking, closeOverlay, exec, focused, hc, home, knownAgents, layout, notify, openOverlay, panes, pickFolder, props, readTextFile, run, setShared, settings, shared, spaces, terminals, theme, window, writeTextFile } from "herdr";
+import { backoff, cleanText, commentSnapshot, newComments, nextPoll, statusKey, summary } from "./data.mjs";
+import { draw, drawPicker, drawPromptPreview, splitSend, words } from "./ui.js";
+import { chooseAgent, idle, mergeAction, safePath, sendArgs, taskFor, webUrl, worktreeAgents } from "./actions.mjs";
+import { authStatus, createHosts, createReviewReader, loginCommand } from "./hosts.mjs";
+import { BUILTIN, MAX_SEND, TEMPLATE_IDS, createPromptStore, repoHash } from "./prompts.mjs";
+import { createIntegrationsStore, defaultIntegrations, detectRepo, repoKeyOf, settingsFor, statusNames } from "./integrations.mjs";
+import { POLL as BOARD_POLL, createLinksStore, linkBranch, linkCandidates, loadBoard, markMoved, shareable, writeBacks } from "./board.mjs";
+import { createSources, keyOk } from "./sources.mjs";
+import { drawSettings } from "./settings.js";
+import { drawBoard } from "./board.js";
+import { drawStart } from "./start.js";
+import { branchName, startTicket } from "./start.mjs";
+import { startTask } from "./actions.mjs";
+import { drawTicket } from "./ticket.js";
+import { drawAutomations } from "./automations-ui.js";
+import { drawScheduler } from "./scheduler.js";
+import { TICK, createAutomationStore, dueBetween, nextRuns, normalizeAutomation, overlapDecision, placeFor, readRunLog, runCommand, runPrompt } from "./automations.mjs";
+
+// Everything this mod keeps for the user lives in one folder under the app's data folder (D15).
+export const dataDir = () => `${appHome()}/data/pull-request-integrations`;
+const TEMPLATE_REFRESH = 30000;
+const HOST_URLS = { github: "github.com", gitlab: "gitlab.com" };
+const POLL_FALLBACK = 60000;
 
 export function location() {
   const f = focused(), space = spaces().find(s => s.id === f?.space) ?? spaces().find(s => s.active);
@@ -24,10 +44,11 @@ function find(node, id) {
   return null;
 }
 
-function shown() {
+// Whether the right panel is open on one of this mod's stack children ("pull-request", "ticket" or "automations").
+function shown(id = "pull-request") {
   if (checking() || !window()?.visible) return false;
   const tree = layout(), panel = find(tree, "panel"), stack = find(tree, "panel-body");
-  return Boolean(panel && !panel.hidden && stack?.active === "pull-request");
+  return Boolean(panel && !panel.hidden && stack?.active === id);
 }
 
 function seed(loc) {
@@ -45,10 +66,32 @@ export default class PullRequest extends View {
     const prompt = props()?.promptPreview;
     if (typeof prompt === "string") {
       this.promptPreview = prompt;
-      this.promptEditor = EditorState.new({ value: prompt, readonly: true, soft_wrap: true, line_numbers: false, folding: false });
+      this.promptId = props()?.promptId;
+      this.promptReadonly = props()?.promptReadonly === true;
+      this.promptTemplate = props()?.promptTemplate;
+      this.promptTitle = props()?.promptTitle;
+      this.promptEditor = EditorState.new({ value: prompt, readonly: this.promptReadonly, soft_wrap: true, line_numbers: false, folding: false });
       return;
     }
-    this.read = createReader(exec);
+    this.hosts = createHosts(exec);
+    this.store = createPromptStore({ dir: dataDir(), read: path => readTextFile(path), write: writeTextFile });
+    this.initIntegrations(cx);
+    this.read = createReviewReader(exec, { hosts: this.hosts, settings: loc => this.repoSettings(loc) });
+    this.mode = props()?.view ?? null;
+    if (this.mode === "settings") { this.initSettings(cx); return; }
+    if (this.mode === "board") { this.initBoard(cx); return; }
+    if (this.mode === "start") { this.initStart(cx); return; }
+    if (this.mode === "automations") { this.initAutomations(cx); return; }
+    if (this.mode === "scheduler") { this.initScheduler(cx); return; }
+    this.templates = new Map();
+    this.previews = new Map();
+    this.previewCount = 0;
+    this.sent = new Map();
+    cx.spawn(async () => {
+      try {
+        for (const [subject, entries] of Object.entries(await this.store.loadSent())) if (!this.sent.has(subject)) this.sent.set(subject, entries);
+      } catch { /* The log is only for "View sent prompt"; sending still works without it. */ }
+    });
     this.entries = new Map();
     this.rate = new Map();
     this.harnesses = new Map();
@@ -58,10 +101,413 @@ export default class PullRequest extends View {
     catch { this.seen = new Map(); }
     try { this.picks = new Map(JSON.parse(localStorage.getItem("pr.agent") ?? "[]")); }
     catch { this.picks = new Map(); }
+    if (this.mode === "ticket") this.initTicket(cx);
     if (!checking()) cx.timer.every(1000, (cx) => {
-      if (shown()) this.sync(cx);
+      if (this.mode === "ticket") this.syncTicket(cx);
+      else if (shown()) this.sync(cx);
       else this.viewing = null;
+      this.collectOutbox(cx);
+      this.checkConfig(cx);
       this.drain(cx);
+    });
+  }
+
+  // ---- the Integrations file (D6): every view reads it, the settings tab writes it ----
+  initIntegrations(cx) {
+    this.config = defaultIntegrations();
+    this.repoKeys = new Map();
+    this.seenRev = shared("integrations.rev") ?? 0;
+    this.integrations = createIntegrationsStore({ dir: dataDir(), read: path => readTextFile(path), write: writeTextFile, onSaved: () => {
+      this.ownRev = (shared("integrations.rev") ?? 0) + 1;
+      setShared("integrations.rev", this.ownRev);
+    } });
+    this.configReady = new Promise(done => {
+      cx.spawn(async cx => {
+        try { this.config = await this.integrations.load(); } catch { /* No file, or unreadable: today's behaviour. */ }
+        done();
+        cx.notify();
+      });
+    });
+  }
+
+  // Another copy saved the file: read it again. Our own saves are already in `this.config`.
+  checkConfig(cx) {
+    const rev = shared("integrations.rev") ?? 0;
+    if (rev === this.seenRev) return;
+    this.seenRev = rev;
+    if (rev === this.ownRev) return;
+    cx.spawn(async cx => {
+      try {
+        this.config = await this.integrations.load();
+        this.releaseFields?.();
+      } catch { /* Keep what we have. */ }
+      cx.notify();
+    });
+  }
+
+  repoSettings(loc) {
+    return settingsFor(this.config, this.repoKeys.get(loc.cwd));
+  }
+
+  // ---- Integrations tab (view: "settings") ----
+  initSettings(cx) {
+    this.section = props()?.section ?? "connections";
+    this.fields = new Map();
+    this.auth = new Map();
+    this.pendingEdits = [];
+    this.settingsNote = null;
+    const id = TEMPLATE_IDS.includes(props()?.template) ? props().template : "fix";
+    this.promptEdit = { id, scope: "all", editor: null, source: "", note: null, agentKey: "", agentPrefix: "" };
+    this.loadRepoNow(cx);
+    this.selectTemplate(id, "all", cx);
+    if (!checking()) cx.timer.every(1000, cx => this.checkConfig(cx));
+  }
+
+  releaseFields() {
+    for (const state of this.fields?.values() ?? []) state.release?.();
+    this.fields?.clear();
+  }
+
+  // A text box keeps its own state. `apply(data, text)` returns the new settings (or `data` itself for no change).
+  field(id, value, apply, placeholder) {
+    let state = this.fields.get(id);
+    if (!state) {
+      state = InputState.new({ placeholder, value: String(value ?? "") });
+      this.fields.set(id, state);
+      state.on("change", (_event, cx) => {
+        const text = state.value();
+        if (apply(this.config, text) !== this.config) this.edit(cx, data => apply(data, text));
+      });
+    }
+    return state;
+  }
+
+  // Settings save themselves: the change shows at once, and the file is written 300 ms after the last change.
+  edit(cx, change) {
+    const before = this.config.connections.map(c => c.id);
+    this.config = change(this.config);
+    for (const id of before.filter(id => !this.config.connections.some(c => c.id === id))) {
+      for (const key of [...this.fields.keys()].filter(key => key.startsWith(`${id}.`))) { this.fields.get(key).release?.(); this.fields.delete(key); }
+    }
+    this.pendingEdits.push(change);
+    this.settingsNote = "Saving…";
+    this.saveTimer?.cancel?.();
+    this.saveTimer = cx.timer.after(300, cx => this.flush(cx));
+    cx.notify();
+  }
+
+  async flush(cx) {
+    const edits = this.pendingEdits.splice(0);
+    this.saveTimer = null;
+    if (!edits.length) return;
+    try {
+      await this.integrations.change(data => edits.reduce((current, change) => change(current), data));
+      this.settingsNote = null;
+    } catch (error) { this.settingsNote = `Could not save: ${error.message ?? error}`; }
+    cx.notify();
+  }
+
+  openSection(id, cx) {
+    this.section = id;
+    cx.notify();
+  }
+
+  loadRepoNow(cx) {
+    cx.spawn(async cx => {
+      try {
+        const loc = location();
+        const top = await exec("git", ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"], { cwd: loc.cwd, on: loc.on, timeout: 15000 });
+        if (top.code !== 0) { this.repoNote = "This space is not in a git repository."; return; }
+        const [folder, common] = top.stdout.split("\n").map(line => line.trim());
+        const remotes = await exec("git", ["remote", "-v"], { cwd: folder, on: loc.on, timeout: 15000 });
+        const key = repoKeyOf(loc.on, common);
+        this.repoNow = { key, folder, on: loc.on, hash: repoHash(key), detect: detectRepo(remotes.stdout, this.config.connections, this.config.repos[key]) };
+      } catch (error) { this.repoNote = String(error.message ?? error); }
+      cx.notify();
+    });
+  }
+
+  // The Prompts section: the editor shows what a send would use for this template and scope.
+  selectTemplate(id, scope, cx) {
+    const old = this.promptEdit.editor;
+    this.promptEdit = { ...this.promptEdit, id, scope: scope === "repo" && this.repoNow ? "repo" : "all", editor: null, source: "", note: null };
+    old?.release();
+    const state = this.promptEdit;
+    cx.spawn(async cx => {
+      try {
+        const edit = await this.store.editOf(id, { repoHash: state.scope === "repo" ? this.repoNow.hash : undefined });
+        if (this.promptEdit !== state) return;
+        state.source = edit ? (edit.repo ? "this repo's wording" : "the shared wording") : "the built-in wording";
+        state.editor = EditorState.new({ value: edit?.text ?? BUILTIN[id], language: "markdown", soft_wrap: true, line_numbers: false, folding: false });
+      } catch (error) { state.note = `Could not read the template: ${error.message ?? error}`; }
+      cx.notify();
+    });
+    cx.notify();
+  }
+
+  bumpRev() {
+    this.ownRev = (shared("integrations.rev") ?? 0) + 1;
+    setShared("integrations.rev", this.ownRev);
+  }
+
+  saveTemplate(cx) {
+    const { id, scope, editor } = this.promptEdit;
+    if (!editor) return;
+    cx.spawn(async cx => {
+      try {
+        await this.store.saveTemplate(id, editor.value(), { repoHash: scope === "repo" ? this.repoNow.hash : undefined });
+        this.promptEdit.note = "Saved";
+        this.bumpRev();
+      } catch (error) { this.promptEdit.note = `Could not save: ${error.message ?? error}`; }
+      cx.notify();
+    });
+  }
+
+  resetTemplate(cx) {
+    const { id, scope } = this.promptEdit;
+    cx.spawn(async cx => {
+      try {
+        await this.store.resetTemplate(id, { repoHash: scope === "repo" ? this.repoNow.hash : undefined });
+        this.bumpRev();
+        this.selectTemplate(id, scope, cx);
+        this.promptEdit.note = "Back to the built-in wording";
+      } catch (error) { this.promptEdit.note = `Could not reset: ${error.message ?? error}`; }
+      cx.notify();
+    });
+  }
+
+  saveAgentPrefix(cx) {
+    const { agentKey, agentPrefix } = this.promptEdit;
+    cx.spawn(async cx => {
+      try {
+        await this.store.saveAgentPrefix(String(agentKey ?? "").trim(), agentPrefix ?? "");
+        this.promptEdit.note = "Agent prefix saved";
+        this.bumpRev();
+      } catch (error) { this.promptEdit.note = `Could not save: ${error.message ?? error}`; }
+      cx.notify();
+    });
+  }
+
+  checkAuth(connection, cx) {
+    this.auth.set(connection.id, { state: "checking", message: "Checking…" });
+    cx.spawn(async cx => {
+      this.auth.set(connection.id, await authStatus(exec, connection.kind, connection.host, { cwd: this.repoNow?.folder, on: null }));
+      cx.notify();
+    });
+    cx.notify();
+  }
+
+  // Sign-in is the CLI's own, in a terminal the person can see; no token passes through this mod.
+  signIn(connection, cx) {
+    const command = loginCommand(connection.kind, connection.host);
+    if (!command) return;
+    cx.spawn(async cx => {
+      try {
+        const cwd = this.repoNow?.folder;
+        const result = checked(await hc(["run", "--bg", "--no-parent", "--json", ...cwd ? ["--cwd", cwd] : [], "--", ...command]));
+        const address = JSON.parse(result.stdout).address;
+        const deadline = Date.now() + 2000;
+        while (!terminals().some(term => term.address === address) && Date.now() < deadline) await cx.sleep(100);
+        run("terminal.peek", { terminal: address });
+      } catch (error) { this.settingsNote = `Could not start sign-in: ${error.message ?? error}`; }
+      cx.notify();
+    });
+  }
+
+  pickFolder(connection, cx) {
+    cx.spawn(async cx => {
+      const folder = await pickFolder({ prompt: "Choose" });
+      if (folder) {
+        this.fields.get(`${connection.id}.folder`)?.set_value(folder);
+        this.edit(cx, data => ({ ...data, connections: data.connections.map(c => c.id === connection.id ? { ...c, folder } : c) }));
+      }
+    });
+  }
+
+  // ---- Tickets board tab (view: "board") ----
+  initBoard(cx) {
+    this.sourceFor = createSources({ exec, read: path => readTextFile(path), write: writeTextFile });
+    this.links = createLinksStore({ dir: dataDir(), read: path => readTextFile(path), write: writeTextFile });
+    this.board = null;
+    this.boardDue = 0;
+    this.boardDelay = 0;
+    this.moving = new Set();
+    this.creating = false;
+    if (checking()) return;
+    this.refreshSeen = shared("tickets.refresh") ?? 0;
+    cx.timer.every(1000, cx => {
+      this.checkConfig(cx);
+      const refresh = shared("tickets.refresh") ?? 0;
+      if (refresh !== this.refreshSeen) { this.refreshSeen = refresh; this.boardDue = 0; }
+      // Only while the Tickets tab is the one showing. A load that fell due meanwhile happens when it is shown again.
+      if (this.boardShown() && Date.now() >= this.boardDue) this.loadBoardNow(cx);
+    });
+    this.loadBoardNow(cx);
+  }
+
+  boardShown() {
+    if (!window()?.visible) return false;
+    return spaces().find(space => space.active)?.tabs?.find(tab => tab.active)?.name === "Tickets";
+  }
+
+  // Reads the repo's trackers, branches and PRs. Every two minutes while the window shows; five minutes or more after a rate limit.
+  loadBoardNow(cx, force = false) {
+    if (this.boardLoading || (!force && Date.now() < this.boardDue)) return;
+    this.boardLoading = true;
+    cx.spawn(async cx => {
+      try {
+        const loc = location();
+        const links = await this.links.load();
+        const board = await loadBoard({ exec, sourceFor: this.sourceFor, hosts: this.hosts, config: this.config, links, ctx: { cwd: loc.cwd, on: loc.on } });
+        const limited = board.errors?.some(error => /rate limit|\b429\b/i.test(error.message));
+        this.boardDelay = limited ? backoff(this.boardDelay) : 0;
+        this.boardDue = Date.now() + (limited ? this.boardDelay : BOARD_POLL);
+        this.board = board;
+        this.boardCheckedAt = Date.now();
+        this.boardNote = null;
+        if (board.kind === "ok") {
+          setShared("tickets.data", { ...(shared("tickets.data") ?? {}), [board.repoKey]: { at: Date.now(), entries: shareable(board.columns) } });
+          await this.writeBack(board, links, loc);
+        }
+      } catch (error) {
+        this.boardNote = String(error.message ?? error);
+        this.boardDelay = backoff(this.boardDelay);
+        this.boardDue = Date.now() + this.boardDelay;
+      } finally { this.boardLoading = false; cx.notify(); }
+    });
+  }
+
+  // F3: when a ticket's branch gets an open PR, move the ticket once. A move that worked is remembered in ticket-links.json.
+  async writeBack(board, links, loc) {
+    for (const item of writeBacks(board.columns, this.config.statusMap, links[board.repoKey] ?? {})) {
+      const id = `${board.repoKey}:${item.conn}:${item.key}:${item.column}`;
+      if (this.moving.has(id)) continue;
+      this.moving.add(id);
+      try {
+        const connection = this.config.connections.find(c => c.id === item.conn);
+        await this.sourceFor(connection, { cwd: board.folder, on: loc.on }).move(item.key, item.status);
+        await this.links.change(all => ({ ...all, [board.repoKey]: markMoved(all[board.repoKey] ?? {}, item) }));
+      } catch (error) {
+        this.moving.delete(id);
+        this.boardNote = `Could not update ${item.key}: ${error.message ?? error}`;
+      }
+    }
+  }
+
+  trackerUrl(connection) {
+    if (connection.kind === "command") return webUrl(connection.urlTemplate?.replaceAll("{key}", ""));
+    return HOST_URLS[connection.kind] ? webUrl(`https://${connection.host || HOST_URLS[connection.kind]}`) : null;
+  }
+
+  // F1: a card click shows the ticket in the right panel; the ticket panel follows this shared value.
+  selectTicket(entry, cx) {
+    setShared("tickets.selected", { ...(shared("tickets.selected") ?? {}), [this.board.repoKey]: { conn: entry.conn, key: entry.ticket.key, branch: entry.branch } });
+    this.selectedKey = `${entry.conn}:${entry.ticket.key}`;
+    run("layout.select", { stack: "panel-body", child: "ticket" });
+    run("layout.show", { id: "panel" });
+    cx.notify();
+  }
+
+  // F2: the Start dialog is its own copy of this mod; it reports back through shared("tickets.refresh").
+  startDialog(entry, cx) {
+    const board = this.board;
+    if (board?.kind !== "ok") return;
+    const loc = location();
+    openOverlay({ mod: "pull-request", kind: "dialog", width: 520, height: 560, props: { view: "start", start: {
+      ticket: { ...entry.ticket }, conn: entry.conn,
+      repo: { folder: board.folder, on: loc.on, key: board.repoKey, name: board.repoName, commonDir: board.commonDir } } } });
+    cx.notify();
+  }
+
+  // F7: link an untracked branch to a ticket, or make a ticket from its PR.
+  startLink(branch, cx) {
+    this.linking = { branch };
+    if (this.linkInput) this.linkInput.set_value("");
+    cx.notify();
+  }
+
+  linkField() {
+    if (!this.linkInput) {
+      this.linkInput = InputState.new({ placeholder: "Search by key or title" });
+      this.linkInput.on("change", (_e, cx) => cx.notify());
+    }
+    return this.linkInput;
+  }
+
+  linkResults() {
+    return this.board?.kind === "ok" ? linkCandidates(this.board.columns, this.linkInput?.value()) : [];
+  }
+
+  cancelLink(cx) {
+    this.linking = null;
+    cx.notify();
+  }
+
+  linkTo(entry, cx) {
+    const branch = this.linking?.branch, repoKey = this.board?.repoKey;
+    if (!branch || !repoKey) return;
+    this.linking = null;
+    cx.spawn(async cx => {
+      try {
+        await this.links.change(all => ({ ...all, [repoKey]: linkBranch(all[repoKey] ?? {}, branch, entry.conn, entry.ticket.key) }));
+        this.boardNote = null;
+        this.loadBoardNow(cx, true);
+      } catch (error) { this.boardNote = `Could not link ${branch}: ${error.message ?? error}`; }
+      cx.notify();
+    });
+    cx.notify();
+  }
+
+  canCreateFromPr() {
+    return this.board?.kind === "ok" && this.board.trackers.some(c => this.sourceFor(c, { cwd: this.board.folder, on: null })?.caps.create);
+  }
+
+  // Makes a ticket from the PR's title, then links the branch to it.
+  createFromPr(entry, cx) {
+    const board = this.board;
+    if (!entry.pr || board?.kind !== "ok") return;
+    const loc = location();
+    const connection = board.trackers.find(c => this.sourceFor(c, { cwd: board.folder, on: loc.on })?.caps.create);
+    if (!connection) return;
+    const source = this.sourceFor(connection, { cwd: board.folder, on: loc.on });
+    cx.spawn(async cx => {
+      try {
+        const made = await source.create({ title: entry.pr.title ?? entry.branch, body: `Created from ${entry.pr.url ?? `branch ${entry.branch}`}` });
+        const key = made?.key ?? /\/(\d+)\/?$/.exec(made?.url ?? "")?.[1];
+        if (key) await this.links.change(all => ({ ...all, [board.repoKey]: linkBranch(all[board.repoKey] ?? {}, entry.branch, connection.id, String(key)) }));
+        this.boardNote = key ? null : "The ticket was created, but its key is unknown. Link the branch from the list.";
+        this.loadBoardNow(cx, true);
+      } catch (error) { this.boardNote = `Could not create the ticket: ${error.message ?? error}`; }
+      cx.notify();
+    });
+  }
+
+  newTicketField() {
+    this.newField ??= InputState.new({ placeholder: "Ticket title" });
+    return this.newField;
+  }
+
+  toggleCreate(cx) {
+    this.creating = !this.creating;
+    cx.notify();
+  }
+
+  createTicket(cx) {
+    const title = this.newField?.value().trim();
+    const board = this.board;
+    if (!title || board?.kind !== "ok") return;
+    const loc = location();
+    const source = board.trackers.map(c => this.sourceFor(c, { cwd: board.folder, on: loc.on })).find(s => s?.caps.create);
+    if (!source) return;
+    cx.spawn(async cx => {
+      try {
+        await source.create({ title, body: "" });
+        this.newField.set_value("");
+        this.creating = false;
+        this.boardNote = null;
+        this.loadBoardNow(cx, true);
+      } catch (error) { this.boardNote = `Could not create the ticket: ${error.message ?? error}`; }
+      cx.notify();
     });
   }
 
@@ -128,6 +574,7 @@ export default class PullRequest extends View {
         }
         if (!["rate", "error"].includes(value.kind)) {
           item.data = value;
+          if (value.commonDir) this.repoKeys.set(loc.cwd, repoKeyOf(loc.on, value.commonDir));
           if (active() && value.folder && value.branch) setShared("pr.focused", {
             ...value.kind === "pr" ? summary(value.pr, value.checks) : {},
             key: statusKey(loc.on, value.folder), folder: value.folder, on: loc.on, branch: value.branch, updatedAt: Date.now(),
@@ -159,18 +606,19 @@ export default class PullRequest extends View {
       item.due = now + nextPoll(item.data);
     }
     item.error = ["rate", "error"].includes(value.kind) ? value : null;
-    if (value.kind === "auth") item.data = { kind: "auth" };
+    // Keep which host asked for the sign-in, so the message names the right CLI.
+    if (value.kind === "auth") item.data = { kind: "auth", hostKind: value.hostKind, noun: value.noun, host: value.host };
     item.checkedAt = now;
   }
 
   async logs(item, data, cx) {
-    const { folder, on, repo, checks } = data;
+    const { checks } = data;
     const failing = checks.filter(c => c.status === "failed" && c.runId);
     const keyOf = (c) => JSON.stringify([c.key, c.runId, c.jobId, c.completedAt]);
     const fresh = new Set(failing.map(keyOf));
     for (const key of item.logs.keys()) if (!fresh.has(key)) item.logs.delete(key);
     for (const check of failing) {
-      if (!shown() || this.current !== item) return null;
+      if (!this.here() || this.current !== item) return null;
       const key = keyOf(check);
       check.lines = item.logs.get(key);
       if (check.lines) {
@@ -178,20 +626,14 @@ export default class PullRequest extends View {
         continue;
       }
       if (item.failed.has(key)) continue;
-      const args = ["run", "view", check.runId, "--repo", repo, "--log-failed"];
-      if (check.jobId) args.push("--job", check.jobId);
       try {
-        const result = await exec("gh", args, { cwd: folder, on, timeout: 20000 });
-        if (result.code !== 0) {
-          const kind = ghFailure(result);
-          if (kind === "rate" || kind === "auth") return kind;
-          check.logError = "Failed log unavailable";
-        } else {
-          const lines = failureLines(result.stdout);
-          check.lines = { first: lines.slice(0, 3), last: lines.slice(-40) };
-          item.logs.set(key, check.lines);
-        }
-      } catch { check.logError = "Failed log unavailable"; }
+        const lines = await this.hostOf(data).logs(check, data);
+        check.lines = { first: lines.slice(0, 3), last: lines.slice(-40) };
+        item.logs.set(key, check.lines);
+      } catch (error) {
+        if (error?.kind === "rate" || error?.kind === "auth") return error.kind;
+        check.logError = "Failed log unavailable";
+      }
       finally {
         if (check.logError) item.logs.set(key, { first: [], last: [], unavailable: true });
         cx.notify();
@@ -232,14 +674,53 @@ export default class PullRequest extends View {
 
   isCurrent(data) {
     const current = this.current?.data;
+    // The ticket panel shows the ticket's own worktree, wherever the keyboard is.
+    const where = this.mode === "ticket" ? true : JSON.stringify(this.current?.loc) === JSON.stringify(location());
     return current?.kind === data.kind && current.folder === data.folder && current.on === data.on && current.branch === data.branch &&
-      current.pr?.number === data.pr?.number && JSON.stringify(this.current.loc) === JSON.stringify(location());
+      current.pr?.number === data.pr?.number && where;
   }
 
-  preparePrompt(data, selection, cx) {
+  hostOf(data) {
+    return data?.hostKind === "gitlab" ? this.hosts.gitlab : this.hosts.github;
+  }
+
+  // Personal wording is read from the data folder ahead of time, because sending and previewing are synchronous.
+  // Until it has loaded (or when it can't be read) the built-in wording is used.
+  templateKey(data, agent) {
+    return JSON.stringify([repoHash(JSON.stringify([data.on ?? null, data.commonDir ?? data.folder])), agent ?? null]);
+  }
+
+  templatesFor(data, agent) {
+    return this.templates.get(this.templateKey(data, agent))?.texts ?? {};
+  }
+
+  prime(data, agent, cx) {
+    const key = this.templateKey(data, agent), entry = this.templates.get(key), rev = shared("integrations.rev") ?? 0;
+    if (entry && (entry.loading || (entry.rev === rev && Date.now() - entry.at < TEMPLATE_REFRESH))) return;
+    this.templates.set(key, { ...entry, loading: true, at: entry?.at ?? 0 });
+    const [repo] = JSON.parse(key);
+    cx.spawn(async cx => {
+      const texts = {};
+      try {
+        for (const id of TEMPLATE_IDS) texts[id] = await this.store.loadTemplate(id, { repoHash: repo, agent });
+        this.templates.set(key, { texts, at: Date.now(), rev });
+      } catch (error) {
+        this.templates.set(key, { texts: {}, at: Date.now(), rev, error: String(error.message ?? error) });
+      }
+      cx.notify();
+    });
+  }
+
+  preparePrompt(data, selection, cx, agent = null) {
     if (!this.isCurrent(data)) return null;
     this.menu = null;
-    const task = taskFor(this.current.data, selection);
+    let task;
+    const subject = selection.create ? { ...this.current.data, footer: this.footerFor(this.current.data) } : this.current.data;
+    try { task = taskFor(subject, selection, this.templatesFor(data, agent)); }
+    catch (error) {
+      task = taskFor(subject, selection);
+      if (task) this.actionNote = `Your prompt template could not be used (${error.message ?? error}). Using the built-in wording.`;
+    }
     if (!task) {
       this.actionNote = "No open review feedback or failed checks to send";
       cx.notify();
@@ -247,16 +728,91 @@ export default class PullRequest extends View {
     return task;
   }
 
+  // The PR footer from Integrations ("Closes {key}") when this branch is linked to a ticket. The agent is asked to write it;
+  // Herdr never posts anything to the host itself.
+  footerFor(data) {
+    const footer = String(this.config?.branch?.footer ?? "").trim();
+    const entry = footer ? shared("tickets.data")?.[repoKeyOf(data.on, data.commonDir)]?.entries?.find(item => item.branch === data.branch) : null;
+    return entry && keyOk(entry.key) ? footer.replaceAll("{key}", entry.key) : "";
+  }
+
   previewPrompt(data, selection, cx) {
-    const task = this.preparePrompt(data, selection, cx);
+    const task = this.preparePrompt(data, selection, cx, this.targets(data).pick?.program.key);
     if (!task) return;
-    openOverlay({ mod: "pull-request", kind: "dialog", width: 640, height: 460, props: { promptPreview: task } });
+    this.openPreview({ promptPreview: task, promptId: `preview-${Date.now()}-${++this.previewCount}`, promptTemplate: selection.create ? "create" : "fix" }, { data, selection });
+    cx.notify();
+  }
+
+  openPreview(props, request) {
+    if (request) {
+      this.previews.set(props.promptId, request);
+      for (const id of [...this.previews.keys()].slice(0, -10)) this.previews.delete(id);
+    }
+    openOverlay({ mod: "pull-request", kind: "dialog", width: 640, height: 460, props });
+  }
+
+  // "View sent prompt": the newest prompt sent for this pull request (the file keeps the last 20).
+  sentKey(data) {
+    return JSON.stringify([data.on ?? null, data.repo ?? data.folder, data.pr?.number ?? data.branch]);
+  }
+
+  lastSent(data) {
+    return this.sent.get(this.sentKey(data))?.at(-1) ?? null;
+  }
+
+  viewSent(data, cx) {
+    const entry = this.lastSent(data);
+    if (!entry) return;
+    this.menu = null;
+    this.openPreview({ promptPreview: entry.text, promptReadonly: true });
+    cx.notify();
+  }
+
+  recordSent(data, text, how, agent, cx) {
+    const subject = this.sentKey(data), entry = { at: Date.now(), how, agent: agent ?? null, text };
+    this.sent.set(subject, [...(this.sent.get(subject) ?? []), entry].slice(-20));
+    // One write at a time, so quick sends do not race on the file's snapshot.
+    const job = (this.logging ?? Promise.resolve()).then(() => this.store.logSent(subject, entry))
+      .catch(() => { /* The prompt was already delivered; a failed log must not undo that. */ });
+    this.logging = job;
+    cx.spawn(() => job);
+  }
+
+  // The editable preview lives in its own dialog copy, which can't reach this copy's agent queue.
+  // It leaves the final text in shared("prompt.outbox"); this copy sends it through the same path as the Send button.
+  collectOutbox(cx) {
+    const box = shared("prompt.outbox");
+    const request = typeof box?.id === "string" ? this.previews.get(box.id) : null;
+    if (!request) return;
+    this.previews.delete(box.id);
+    setShared("prompt.outbox", null);
+    const text = typeof box.text === "string" ? box.text : "";
+    if (!text.trim()) this.actionNote = "The prompt was empty, so nothing was sent";
+    else if (text.length > MAX_SEND) this.actionNote = `The prompt is longer than ${MAX_SEND} characters, so nothing was sent`;
+    else if (!this.isCurrent(request.data)) this.actionNote = "The view changed before the prompt was sent. Open the preview again.";
+    else {
+      this.menu = null;
+      this.deliver(request.data, text, this.targets(request.data).pick, cx);
+      return;
+    }
     cx.notify();
   }
 
   copyPreview(cx) {
-    cx.write_to_clipboard(this.promptPreview);
+    cx.write_to_clipboard(this.promptEditor.value());
     this.previewCopied = true;
+    cx.notify();
+  }
+
+  resetPreview(cx) {
+    this.promptEditor.set_value(this.promptPreview);
+    this.previewCopied = false;
+    cx.notify();
+  }
+
+  sendPreview(cx) {
+    setShared("prompt.outbox", { id: this.promptId, text: this.promptEditor.value() });
+    this.closePreview();
     cx.notify();
   }
 
@@ -264,17 +820,34 @@ export default class PullRequest extends View {
     closeOverlay(props().overlay);
   }
 
+  // "Edit template ›": the Integrations tab, on the Prompts section for this template.
+  editTemplate(cx) {
+    this.openSettings({ section: "prompts", template: this.promptTemplate }, cx);
+    this.closePreview();
+  }
+
+  openSettings(options, cx) {
+    run("tab.new", { name: "Integrations", mod: "pull-request", props: { view: "settings", ...options } });
+    cx?.notify();
+  }
+
   close() {
     this.promptEditor?.release();
+    this.promptEdit?.editor?.release();
+    this.releaseFields?.();
   }
 
   send(data, selection, pick, cx) {
-    const task = this.preparePrompt(data, selection, cx);
-    if (!task) return;
+    const task = this.preparePrompt(data, selection, cx, pick?.program.key);
+    if (task) this.deliver(data, task, pick, cx);
+  }
+
+  deliver(data, task, pick, cx) {
     const { running, space } = this.targets(data);
     if (!pick) {
       cx.write_to_clipboard(task);
       this.actionNote = "Prompt copied";
+      this.recordSent(data, task, "copied", null, cx);
     } else if (space) {
       this.picks.set(space, pick.program.key);
       localStorage.setItem("pr.agent", JSON.stringify([...this.picks]));
@@ -293,6 +866,7 @@ export default class PullRequest extends View {
         try {
           run("tab.new", { space, folder: data.folder, argv: pick.program.run, task, focus: false });
           this.actionNote = `Starting ${pick.program.name}`;
+          this.recordSent(data, task, "started", pick.program.name, cx);
         } catch (e) { this.actionNote = `Could not start ${pick.program.name}: ${e.message ?? e}`; }
       }
     }
@@ -323,12 +897,13 @@ export default class PullRequest extends View {
             try { delivery = JSON.parse(result.stdout); } catch {}
             if (delivery?.skipped || delivery?.sent === false) continue;
             this.delivered.set(address, ready.seq);
+            this.recordSent(data, task, "sent", name, cx);
             note = `Sent to ${name}`;
           } catch (e) {
             const live = current();
             if (live && !idle(live)) continue;
             note = `Could not send to ${name}: ${e.message ?? e}`;
-            if (!this.isCurrent(data) || !shown()) notify({ title: "Pull request task was not sent", body: note, level: "warning" });
+            if (!this.isCurrent(data) || !this.here()) notify({ title: "Pull request task was not sent", body: note, level: "warning" });
           }
           items.shift();
           if (!items.length) {
@@ -381,7 +956,7 @@ export default class PullRequest extends View {
 
   openLog(data, check, cx) {
     if (!this.isCurrent(data)) return;
-    if (!check.runId) { this.openUrl(check.url, cx); return; }
+    if (!check.runId || data.hostKind === "gitlab") { this.openUrl(check.url, cx); return; }
     this.act(data, cx, async cx => {
       const args = ["run", "--bg", "--no-parent", "--json", "--cwd", data.folder];
       if (data.on) args.push("--on", data.on);
@@ -397,52 +972,514 @@ export default class PullRequest extends View {
 
   rerun(data, failing, cx) {
     this.act(data, cx, async cx => {
-      const ids = [...new Set(failing.map(c => c.runId).filter(Boolean))];
-      for (const id of ids) checked(await exec("gh", ["run", "rerun", id, "--repo", data.repo, "--failed"], { cwd: data.folder, on: data.on }));
-      if (this.isCurrent(data)) this.sync(cx, true);
-      return ids.length === 1 ? "Requested a rerun of failed jobs" : `Requested reruns of ${ids.length} workflows`;
+      const count = await this.hostOf(data).rerun(data, failing);
+      if (this.isCurrent(data)) this.refresh(cx);
+      return count === 1 ? "Requested a rerun of failed jobs" : `Requested reruns of ${count} workflows`;
     });
   }
 
   merge(data, action, cx) {
-    if (this.busy || !shown() || !this.isCurrent(data) || this.current.loading || this.current.error ||
+    if (this.busy || !this.here() || !this.isCurrent(data) || this.current.loading || this.current.error ||
       this.mergeConfirmation !== action.key || mergeAction(this.current.data)?.key !== action.key) return;
     const item = this.current;
     this.mergeConfirmation = null;
+    // F5 (ticket panel only): delete the branch, move the ticket to Done, offer to remove the worktree.
+    const extras = this.mode === "ticket" ? this.mergeOptions : {};
     this.act(data, cx, async cx => {
       try {
-        const fresh = await readMergeState(exec, data);
-        if (!shown() || !this.isCurrent(data) || mergeAction(fresh)?.key !== action.key) {
-          throw new Error("The pull request changed. Review its current status and try again.");
-        }
-        const opts = { cwd: data.folder, on: data.on, timeout: 20000 };
-        const result = checked(await exec("gh", mergeArgs(fresh, action), opts));
+        const w = words(data);
+        const output = await this.hostOf(data).merge(data, { ...action, deleteBranch: extras.deleteBranch === true }, fresh => {
+          if (!this.here() || !this.isCurrent(data) || mergeAction(fresh)?.key !== action.key) {
+            throw new Error(`The ${w.noun} changed. Review its current status and try again.`);
+          }
+        });
         const request = { merge: "Merge requested", queue: "Merge queue requested", auto: "Auto-merge requested" };
-        return cleanText(result.stdout).trim() || `${request[action.kind]} for #${data.pr.number}`;
+        const note = cleanText(output).trim() || `${request[action.kind]} for ${w.ref}${data.pr.number}`;
+        return (await this.afterMerge(data, extras, action)) ?? note;
       } finally {
         item.data = { ...item.data, merge: null };
         item.due = 0;
-        if (shown() && this.isCurrent(data)) this.sync(cx, true);
+        if (this.here() && this.isCurrent(data)) this.refresh(cx);
       }
     });
   }
 
+  refresh(cx) {
+    if (this.mode === "ticket") this.ticketDue = 0;
+    else this.sync(cx, true);
+  }
+
+  // Only a merge that really happened (not auto-merge or a queue) moves the ticket on.
+  async afterMerge(data, extras, action) {
+    if (this.mode !== "ticket" || !this.ticketItem) return null;
+    // Auto-merge and the merge queue only ask; the board moves the ticket when it sees the PR merged.
+    if (action.kind !== "merge") return extras.moveDone ? "Will move to Done when it merges" : null;
+    const notes = [];
+    if (extras.moveDone) {
+      const { conn, key } = this.ticketItem.selected;
+      const connection = this.config.connections.find(c => c.id === conn);
+      const status = statusNames(this.config.statusMap[conn]?.onMerge)[0] ?? "done";
+      try { await this.sourceFor(connection, { cwd: data.folder, on: data.on }).move(key, status); notes.push(`${key} moved to ${status}`); }
+      catch (error) { notes.push(`Could not move ${key}: ${error.message ?? error}`); }
+    }
+    if (extras.removeWorktree && this.current?.loc.space) {
+      openOverlay({ mod: "agents-servers", kind: "dialog", width: 440, height: 260, props: { removeWorktree: { space: this.current.loc.space } } });
+    }
+    return notes.length ? notes.join(". ") : null;
+  }
+
+  // The panel this copy draws is the one the shown stack child belongs to.
+  here() { return shown(this.mode === "ticket" ? "ticket" : this.mode === "automations" ? "automations" : "pull-request"); }
+
   create(data, cx) {
     this.act(data, cx, async () => {
-      const opts = { cwd: data.folder, on: data.on, timeout: 60000 };
-      const head = checked(await exec("git", ["symbolic-ref", "-q", "--short", "HEAD"], opts));
-      if (head.stdout.trim() !== data.branch) throw new Error("The current branch has changed. Refresh and try again.");
-      checked(await exec("git", ["push", "-u", "--", data.remote, data.branch], opts));
-      checked(await exec("gh", createArgs(data), opts));
-      return "Opened the pull request form";
+      await this.hostOf(data).create(data);
+      return `Opened the ${words(data).noun} form`;
     });
+  }
+
+  // ---- Automations: the panel (view: "automations") asks, the scheduler (view: "scheduler") is the only one that runs (C17) ----
+  initAutomations(cx) {
+    this.autoStore = createAutomationStore({ dir: dataDir(), read: path => readTextFile(path), write: writeTextFile });
+    this.autoList = [];
+    this.autoRuns = {};
+    this.autoSel = null;
+    this.autoDraft = null;
+    this.autoFields = new Map();
+    this.autoNote = null;
+    this.autoCount = 0;
+    this.autoSeen = shared("automations.rev") ?? 0;
+    this.loadAutomations(cx);
+    if (!checking()) cx.timer.every(2000, cx => {
+      const rev = shared("automations.rev") ?? 0;
+      if (rev !== this.autoSeen) { this.autoSeen = rev; this.loadAutomations(cx); }
+      cx.notify();
+    });
+  }
+
+  loadAutomations(cx) {
+    cx.spawn(async cx => {
+      try {
+        this.autoList = await this.autoStore.load();
+        this.autoRuns = await this.autoStore.loadRuns();
+      } catch (error) { this.autoNote = `Could not read automations: ${error.message ?? error}`; }
+      cx.notify();
+    });
+  }
+
+  bumpAutomations() {
+    this.autoSeen = (shared("automations.rev") ?? 0) + 1;
+    setShared("automations.rev", this.autoSeen);
+  }
+
+  autoField(id, value, apply, placeholder) {
+    let state = this.autoFields.get(id);
+    if (!state) {
+      state = InputState.new({ placeholder, value: String(value ?? "") });
+      this.autoFields.set(id, state);
+      state.on("change", () => apply(this.autoDraft, state.value()));
+    }
+    return state;
+  }
+
+  selectAuto(id, cx) {
+    this.autoSel = id;
+    this.autoDraft = null;
+    cx.notify();
+  }
+
+  // The editor works on a copy; Save writes it. A new one starts in the repo of the focused pane.
+  editAuto(automation, cx) {
+    for (const state of this.autoFields.values()) state.release?.();
+    this.autoFields.clear();
+    this.autoPrompt?.release();
+    this.autoDraft = { ...automation, trigger: automation.trigger?.cron ? { cron: automation.trigger.cron } : "manual" };
+    this.autoPrompt = EditorState.new({ value: automation.prompt ?? "", soft_wrap: true, line_numbers: false, folding: false });
+    this.autoNote = null;
+    cx.notify();
+  }
+
+  newAuto(cx) {
+    cx.spawn(async cx => {
+      const loc = location();
+      const top = await exec("git", ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"], { cwd: loc.cwd, on: loc.on, timeout: 15000 });
+      const [folder, common] = top.code === 0 ? top.stdout.split("\n").map(line => line.trim()) : ["", ""];
+      this.editAuto({ id: `a${Date.now().toString(36)}`, name: "New automation", kind: "prompt", agent: "", prompt: "", command: "", repo: common ? repoKeyOf(loc.on, common) : "",
+        folder, on: loc.on, where: "space", trigger: "manual", overlap: "skip", closeOnSuccess: false, notify: true }, cx);
+      this.autoSel = null;
+    });
+  }
+
+  saveAuto(cx) {
+    const draft = { ...this.autoDraft, prompt: this.autoPrompt?.value() ?? this.autoDraft.prompt, note: undefined };
+    const clean = normalizeAutomation(draft);
+    if (!clean) { this.autoNote = "Choose a name and what to run"; cx.notify(); return; }
+    if (draft.trigger?.cron && !clean.trigger?.cron) { this.autoNote = "That schedule is not valid: use minute hour day month weekday"; cx.notify(); return; }
+    if (clean.kind === "prompt" ? !clean.prompt.trim() : !clean.command.trim()) { this.autoNote = clean.kind === "prompt" ? "Write the prompt to send" : "Write the command to run"; cx.notify(); return; }
+    cx.spawn(async cx => {
+      try {
+        this.autoList = await this.autoStore.save(list => list.some(item => item.id === clean.id) ? list.map(item => item.id === clean.id ? clean : item) : [...list, clean]);
+        this.autoDraft = null;
+        this.autoSel = clean.id;
+        this.bumpAutomations();
+      } catch (error) { this.autoNote = `Could not save: ${error.message ?? error}`; }
+      cx.notify();
+    });
+  }
+
+  deleteAuto(id, cx) {
+    cx.spawn(async cx => {
+      try { this.autoList = await this.autoStore.save(list => list.filter(item => item.id !== id)); this.autoSel = null; this.bumpAutomations(); }
+      catch (error) { this.autoNote = `Could not delete: ${error.message ?? error}`; }
+      cx.notify();
+    });
+  }
+
+  pauseAuto(automation, cx) {
+    cx.spawn(async cx => {
+      try { this.autoList = await this.autoStore.save(list => list.map(item => item.id === automation.id ? { ...item, paused: item.paused ? undefined : true, note: undefined } : item)); this.bumpAutomations(); }
+      catch (error) { this.autoNote = `Could not save: ${error.message ?? error}`; }
+      cx.notify();
+    });
+  }
+
+  // A run by hand, a retry, or a missed run the person chose to run: all go to the scheduler's queue.
+  queueRun(id, trigger, cx) {
+    const queue = [...(shared("automations.queue") ?? []), { key: `${Date.now()}-${++this.autoCount}`, id, trigger }].slice(-20);
+    setShared("automations.queue", queue);
+    this.autoNote = trigger === "skip" ? null : "Queued. The scheduler starts it within 30 seconds.";
+    cx?.notify();
+  }
+
+  viewRunLog(run, cx) {
+    if (!run.log) return;
+    cx.spawn(async cx => {
+      const body = await this.autoStore.readLog(run.log);
+      openOverlay({ mod: "pull-request", kind: "dialog", width: 640, height: 460, props: { promptPreview: body ?? "(no log)", promptReadonly: true, promptTitle: `Run ${run.n}` } });
+      cx.notify();
+    });
+  }
+
+  initScheduler(cx) {
+    this.autoStore = createAutomationStore({ dir: dataDir(), read: path => readTextFile(path), write: writeTextFile });
+    this.autoList = [];
+    this.running = new Map();
+    this.queuedRuns = new Set();
+    this.missed = [];
+    this.lastTick = Date.now();
+    this.lastSaved = this.lastTick;
+    this.loadedAt = 0;
+    this.autoSeen = shared("automations.rev") ?? 0;
+    this.status = { at: 0, scheduled: 0, running: [], missed: [], next: {} };
+    this.schedulerReady = false;
+    if (checking()) return;
+    cx.spawn(async cx => {
+      try {
+        this.autoList = await this.autoStore.load();
+        const runs = await this.autoStore.loadRuns();
+        this.autoRunsCache = runs;
+        // Runs that fell due while Herdr was closed are offered once each and never run on their own (Q1).
+        if (typeof runs._tick === "number") this.missed = dueBetween(this.autoList, runs._tick, Date.now());
+        this.loadedAt = Date.now();
+      } catch { /* No file yet: nothing is scheduled. */ }
+      this.schedulerReady = true;
+      this.publishStatus();
+      cx.notify();
+    });
+    cx.timer.every(TICK, cx => this.schedulerTick(cx));
+  }
+
+  sharedStatus() {
+    return shared("automations.status");
+  }
+
+  showAutomations() {
+    run("layout.select", { stack: "panel-body", child: "automations" });
+    run("layout.show", { id: "panel" });
+  }
+
+  publishStatus() {
+    const scheduled = this.autoList.filter(item => !item.paused && item.trigger?.cron);
+    this.status = { at: Date.now(), scheduled: scheduled.length, running: [...this.running].map(([id, info]) => ({ id, n: info.n })), missed: this.missed, next: nextRuns(this.autoList, Date.now()) };
+    setShared("automations.status", this.status);
+  }
+
+  schedulerTick(cx) {
+    if (!this.schedulerReady) return;
+    const now = Date.now();
+    const rev = shared("automations.rev") ?? 0;
+    const reload = rev !== this.autoSeen || now - this.loadedAt > 60000;
+    cx.spawn(async cx => {
+      if (reload) {
+        this.autoSeen = rev;
+        this.loadedAt = now;
+        try { this.autoList = await this.autoStore.load(); } catch { /* keep the last list */ }
+      }
+      const due = dueBetween(this.autoList, this.lastTick, now);
+      this.lastTick = now;
+      for (const id of due) this.startRun(id, "schedule", cx);
+      const consumed = new Set(shared("automations.consumed") ?? []);
+      for (const entry of shared("automations.queue") ?? []) {
+        if (consumed.has(entry.key)) continue;
+        consumed.add(entry.key);
+        if (entry.trigger === "skip") this.missed = this.missed.filter(id => id !== entry.id);
+        else { this.missed = this.missed.filter(id => id !== entry.id); this.startRun(entry.id, entry.trigger === "missed" ? "missed" : "manual", cx); }
+      }
+      setShared("automations.consumed", [...consumed].slice(-60));
+      if (now - this.lastSaved > 120000 || due.length) { this.lastSaved = now; try { await this.autoStore.setTick(now); } catch { /* retried next time */ } }
+      this.publishStatus();
+      cx.notify();
+    });
+  }
+
+  startRun(id, trigger, cx) {
+    const automation = this.autoList.find(item => item.id === id);
+    if (!automation) return;
+    const decision = overlapDecision(automation, { running: this.running.has(id), queued: this.queuedRuns.has(id) });
+    if (decision === "queue") { this.queuedRuns.add(id); return; }
+    if (decision !== "start") { if (decision === "skip") this.recordRun(automation, { trigger, status: "skipped", note: "A run was still going", ms: 0 }); return; }
+    const history = this.autoRunsCache?.[id] ?? [];
+    const n = (this.runCounter?.[id] ?? history.at(-1)?.n ?? 0) + 1;
+    this.runCounter = { ...this.runCounter, [id]: n };
+    this.running.set(id, { n, since: Date.now() });
+    cx.spawn(async cx => {
+      const begun = Date.now();
+      let result;
+      try {
+        const directory = String(settings().worktrees?.directory ?? `${home()}/.herdr/worktrees`).replace(/^~(?=\/|$)/, home());
+        const repoName = automation.folder.split("/").filter(Boolean).pop() ?? "repo";
+        if (automation.kind === "command") {
+          const place = await placeFor({ automation, n, exec, directory, repoName });
+          result = await runCommand({ automation, folder: place.folder, n, hc, run, sleep: (ms) => cx.sleep(ms) });
+        } else {
+          const harnesses = (await knownAgents({ on: automation.on })).filter(program => program.installed && program.run?.length);
+          result = await runPrompt({ automation, n, hc, run, exec, spaces: spaces(), panes: panes(), agents: agents(), harnesses, directory, repoName });
+        }
+      } catch (error) {
+        result = { status: "failed", note: String(error.message ?? error), ms: Date.now() - begun, terminal: null };
+        // A worktree that is gone would fail on every fire: pause the automation once and say why.
+        if (error.gone) {
+          result.note = "Worktree gone: pick another";
+          try {
+            this.autoList = await this.autoStore.save(list => list.map(item => item.id === id ? { ...item, paused: true, note: "Worktree gone: pick another" } : item));
+            this.bumpAutomations();
+          } catch { /* the failure is still recorded */ }
+        }
+      }
+      let log = null;
+      if (result.terminal && automation.kind === "command") {
+        try { log = await this.autoStore.writeLog(id, n, await readRunLog(hc, result.terminal)); } catch { /* the run still counts */ }
+      }
+      await this.recordRun(automation, { n, trigger, log, ...result });
+      this.running.delete(id);
+      if (automation.notify && !["sent", "started"].includes(result.status)) notify({ title: `${automation.name}: ${result.status}`, body: result.note || `Run ${n} finished`, level: result.status === "ok" ? "info" : "warning" });
+      if (result.status === "ok" && automation.closeOnSuccess && result.terminal) { try { await hc(["rm", result.terminal]); } catch { /* it stays open */ } }
+      if (this.queuedRuns.delete(id)) this.startRun(id, "queued", cx);
+      this.publishStatus();
+      cx.notify();
+    });
+  }
+
+  async recordRun(automation, run) {
+    const entry = { n: run.n ?? 0, at: Date.now() - (run.ms ?? 0), trigger: run.trigger, status: run.status, ms: run.ms ?? 0, terminal: run.terminal ?? null, note: String(run.note ?? "").slice(0, 300), log: run.log ?? null };
+    try { await this.autoStore.addRun(automation.id, entry); this.bumpAutomations(); } catch { /* history is best effort */ }
+  }
+
+  // ---- Ticket panel (view: "ticket", F1, F4, F5) ----
+  initTicket() {
+    this.sourceFor = createSources({ exec, read: path => readTextFile(path), write: writeTextFile });
+    this.mergeOptions = { deleteBranch: true, moveDone: true, removeWorktree: false };
+    this.ticketItem = null;
+    this.ticketDue = 0;
+    this.ticketDelay = 0;
+  }
+
+  toggleMerge(name, cx) {
+    this.mergeOptions[name] = !this.mergeOptions[name];
+    cx.notify();
+  }
+
+  // The panel follows shared("tickets.selected")[repoKey], which the board sets; the PR is read in the ticket's own worktree.
+  syncTicket(cx) {
+    if (!shown("ticket")) return;
+    // The repo is the focused pane's; it is worked out again whenever that pane's folder or machine changes.
+    const here = location(), hereKey = JSON.stringify([here.cwd, here.on]);
+    if (hereKey !== this.ticketHere && !this.ticketResolving) {
+      this.ticketResolving = true;
+      cx.spawn(async cx => {
+        let key = null;
+        // A folder that is gone or a machine that is unreachable makes git fail: that is "no repo", not a stuck panel.
+        try {
+          const top = await exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd: here.cwd, on: here.on, timeout: 15000 });
+          key = top.code === 0 ? repoKeyOf(here.on, top.stdout.trim()) : null;
+        } catch { key = null; }
+        finally {
+          this.ticketHere = hereKey;
+          this.ticketResolving = false;
+        }
+        if (key !== this.ticketRepoKey) {
+          this.ticketRepoKey = key;
+          this.current = null;
+          this.ticketItem = null;
+          this.ticketDue = 0;
+          this.ticketNote = null;
+          this.menu = null;
+        }
+        cx.notify();
+      });
+      return;
+    }
+    if (!this.ticketRepoKey) return;
+    const selected = shared("tickets.selected")?.[this.ticketRepoKey];
+    const entry = selected ? shared("tickets.data")?.[this.ticketRepoKey]?.entries?.find(item => item.conn === selected.conn && item.key === selected.key) : null;
+    const changed = this.ticketItem?.selected?.key !== selected?.key || this.ticketItem?.selected?.conn !== selected?.conn;
+    this.ticketItem = selected ? { selected, entry, merged: entry?.pr?.state === "MERGED" } : null;
+    if (changed) { this.current = null; this.ticketDue = 0; this.menu = null; this.mergeConfirmation = null; this.actionNote = null; this.ticketNote = null; }
+    // Several repositories can have a space on a branch of this name: the one whose repository matches is used.
+    const candidates = entry?.branch ? spaces().filter(item => item.branch === entry.branch && item.folder) : [];
+    const known = candidates.find(item => item.id === this.ticketSpace);
+    const ordered = known ? [known, ...candidates.filter(item => item !== known)] : candidates;
+    this.ticketSpace = ordered[0]?.id ?? null;
+    if (!ordered.length) { this.current = null; return; }
+    if (this.ticketLoading || Date.now() < this.ticketDue) return;
+    this.ticketLoading = true;
+    cx.spawn(async cx => {
+      try {
+        let loc, value, loadComments, foreign = 0;
+        for (const space of ordered) {
+          loc = { cwd: space.folder, on: space.machine ?? null, space: space.id, branch: entry.branch };
+          ({ loadComments, ...value } = await this.read(loc));
+          if (!value.commonDir || repoKeyOf(loc.on, value.commonDir) === this.ticketRepoKey) { this.ticketSpace = space.id; break; }
+          foreign++;
+          value = null;
+        }
+        if (value?.kind === "pr" && loadComments) Object.assign(value, await loadComments());
+        if (value) value.ticket = { key: entry.key, title: entry.title, url: entry.url };
+        if (!value) {
+          this.current = null;
+          this.ticketNote = foreign ? "That worktree belongs to another repository." : null;
+          this.ticketDue = Date.now() + POLL_FALLBACK;
+        } else if (["rate", "error"].includes(value.kind)) {
+          this.ticketDelay = value.kind === "rate" ? backoff(this.ticketDelay) : 0;
+          this.ticketNote = value.kind === "rate" ? "Rate limited. Waiting to retry." : value.message ?? "Could not read the pull request";
+          this.ticketDue = Date.now() + (this.ticketDelay || POLL_FALLBACK);
+        } else {
+          this.ticketNote = null;
+          this.ticketDelay = 0;
+          const item = { loc, data: value, loading: false, logs: this.current?.logs ?? new Map(), failed: this.current?.failed ?? new Set() };
+          this.current = item;
+          this.ticketDue = Date.now() + nextPoll(value);
+          if (value.kind === "pr" && this.here()) await this.logs(item, value, cx);
+        }
+      } catch (error) { this.ticketNote = String(error.message ?? error); this.ticketDue = Date.now() + POLL_FALLBACK; }
+      this.ticketLoading = false;
+      cx.notify();
+    });
+  }
+
+  goToWorktree(cx) {
+    if (this.ticketSpace) run("space.select", { id: this.ticketSpace });
+    cx.notify();
+  }
+
+  openPrPanel(cx) {
+    run("layout.select", { stack: "panel-body", child: "pull-request" });
+    cx.notify();
+  }
+
+  // ---- Start dialog (view: "start", F2) ----
+  initStart(cx) {
+    this.startProps = props().start;
+    this.sourceFor = createSources({ exec, read: path => readTextFile(path), write: writeTextFile });
+    this.links = createLinksStore({ dir: dataDir(), read: path => readTextFile(path), write: writeTextFile });
+    const s = this.startState = { ready: false, steps: [], running: false, finished: false, harnesses: [], agentKey: null, move: false, assign: false,
+      canMove: false, canAssign: false, moveTo: "", error: null };
+    cx.spawn(async cx => {
+      await this.configReady;
+      const { ticket, conn, repo } = this.startProps;
+      const connection = this.config.connections.find(c => c.id === conn);
+      const source = connection ? this.sourceFor(connection, { cwd: repo.folder, on: repo.on }) : null;
+      s.moveTo = statusNames(this.config.statusMap[conn]?.onStart)[0] ?? "";
+      s.canMove = Boolean(source?.caps.move && s.moveTo);
+      s.canAssign = Boolean(source?.caps.assign);
+      s.move = s.canMove;
+      s.assign = s.canAssign;
+      let base = this.config.branch.base;
+      if (!base) {
+        const head = await exec("git", ["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"], { cwd: repo.folder, on: repo.on, timeout: 10000 });
+        base = head.code === 0 && head.stdout.trim() ? head.stdout.trim() : "HEAD";
+      }
+      const branch = branchName(this.config.branch.name, ticket.key, ticket.title);
+      this.startBranch = InputState.new({ value: branch });
+      this.startBase = InputState.new({ value: base });
+      try { s.harnesses = (await knownAgents({ on: repo.on })).filter(program => program.installed && program.run?.length); } catch { /* "None" still works. */ }
+      s.agentKey = s.harnesses.find(program => program.key === this.config.branch.agent)?.key ?? s.harnesses[0]?.key ?? null;
+      let template;
+      try { template = await this.store.loadTemplate("start", { repoHash: repoHash(repo.key), agent: s.agentKey }); } catch { /* built-in wording */ }
+      let text;
+      try { text = startTask(ticket, branch, ticket.url, template); } catch { text = startTask(ticket, branch, ticket.url); }
+      this.startEditor = EditorState.new({ value: text, soft_wrap: true, line_numbers: false, folding: false });
+      s.ready = true;
+      cx.notify();
+    });
+  }
+
+  pickStartAgent(key, cx) {
+    this.startState.agentKey = key;
+    cx.notify();
+  }
+
+  toggleStart(name, cx) {
+    this.startState[name] = !this.startState[name];
+    cx.notify();
+  }
+
+  closeStart() {
+    closeOverlay(props().overlay);
+  }
+
+  beginStart(cx) {
+    const s = this.startState;
+    if (s.running || s.finished) return;
+    const { ticket, conn, repo } = this.startProps;
+    const connection = this.config.connections.find(c => c.id === conn);
+    const program = s.harnesses.find(item => item.key === s.agentKey);
+    const directory = String(settings().worktrees?.directory ?? `${home()}/.herdr/worktrees`).replace(/^~(?=\/|$)/, home());
+    s.running = true;
+    s.error = null;
+    s.steps = [];
+    cx.spawn(async cx => {
+      try {
+        const result = await startTicket({ exec, run, source: connection ? this.sourceFor(connection, { cwd: repo.folder, on: repo.on }) : null, links: this.links,
+          config: this.config, ticket, conn: { id: conn }, repo, branch: this.startBranch.value().trim(), base: this.startBase.value().trim(), directory,
+          agent: program ? { name: program.name, run: program.run } : null, task: this.startEditor.value(), move: s.move, assign: s.assign });
+        s.steps = result.steps;
+        s.finished = result.steps.some(step => step.ok) && result.ok;
+        setShared("tickets.refresh", Date.now());
+        if (result.ok && result.steps.every(step => step.ok)) cx.timer.after(900, () => this.closeStart());
+      } catch (error) { s.error = String(error.message ?? error); }
+      s.running = false;
+      cx.notify();
+    });
+    cx.notify();
   }
 
   render(cx) {
     if (this.promptEditor) return drawPromptPreview(this, theme());
+    if (this.mode === "start") return drawStart(this, theme());
+    if (this.mode === "ticket") {
+      const loc = this.current?.loc;
+      if (shown("ticket") && loc?.space) { this.findHarnesses(loc.on, cx); this.prime(this.current.data, this.targets(this.current.data).pick?.program.key, cx); }
+      return drawTicket(this, theme());
+    }
+    if (this.mode === "automations") return drawAutomations(this, theme());
+    if (this.mode === "scheduler") return drawScheduler(this, theme());
+    if (this.mode === "settings") return drawSettings(this, theme());
+    if (this.mode === "board") return drawBoard(this, theme());
     this.sync(cx);
     const item = this.current;
     if (shown() && item?.loc.space) this.findHarnesses(item.loc.on, cx);
+    if (shown() && item?.data?.folder) this.prime(item.data, this.targets(item.data).pick?.program.key, cx);
     return draw(this, theme(), item, !item?.data && item && seed(item.loc));
   }
 }

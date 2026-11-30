@@ -6,16 +6,16 @@ const symbol = "pull-request.test.host";
 const hooks = registerHooks({
   resolve(specifier, context, next) {
     const modules = {
-      herdr: "agents checking closeOverlay exec focused hc knownAgents layout notify openOverlay panes props run setShared shared spaces terminals theme window",
+      herdr: "agents appHome checking closeOverlay exec focused hc home knownAgents layout notify openOverlay panes pickFolder props readTextFile run setShared settings shared spaces terminals theme window writeTextFile",
       "gpui-kit": "View div image svg",
-      "gpui-base": "Editor EditorState h_flex TextView v_flex",
+      "gpui-base": "Editor EditorState Input InputState h_flex TextView v_flex",
     };
     if (!modules[specifier]) return next(specifier, context);
     const host = `globalThis[Symbol.for(${JSON.stringify(symbol)})]`;
     const source = modules[specifier].split(" ").map(name => {
       if (name === "View") return "export class View {}";
       if (name === "TextView") return `export const TextView = { markdown: (...args) => ${host}.markdown(...args) };`;
-      if (name === "Editor" || name === "EditorState") return `export const ${name} = { new: (...args) => ${host}.${name}(...args) };`;
+      if (["Editor", "EditorState", "Input", "InputState"].includes(name)) return `export const ${name} = { new: (...args) => ${host}.${name}(...args) };`;
       return `export const ${name} = (...args) => ${host}.${name}(...args);`;
     }).join("\n");
     return { url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true };
@@ -37,9 +37,10 @@ function fixture({ on = "machine.box" } = {}) {
   const agent = { address: address("t1"), pane: "pane-agent", space: space.id, program, status: "working", seq: 1 };
   const shell = { pane: "pane-shell", terminal: address("t2"), cwd: "/checkout", branch: "pr-branch" };
   const worker = { pane: agent.pane, terminal: agent.address, cwd: "/checkout/src", branch: "pr-branch" };
-  const outputs = { calls: [], commands: [], actions: [], overlays: [], shared: [], notices: [], tasks: [], clipboard: [] };
+  const outputs = { calls: [], commands: [], actions: [], overlays: [], closed: [], shared: [], notices: [], tasks: [], clipboard: [] };
   const saved = new Map();
-  const state = { agent, shell, worker, space, outputs, active: "pull-request", visible: true, platform: "linux", terminalList: [],
+  const files = new Map(), sharedValues = new Map();
+  const state = { agent, shell, worker, space, outputs, files, sharedValues, harnessList: [{ key: "claude", name: "Claude Code", run: ["claude"], installed: true }], active: "pull-request", visible: true, platform: "linux", terminalList: [],
     git: async () => ok("/checkout\n"), gh: async () => ok(""), send: async () => ok('{"sent":true}') };
   globalThis.localStorage = { getItem: key => saved.get(key) ?? null, setItem(key, value) { saved.set(key, value); } };
   globalThis[Symbol.for(symbol)] = {
@@ -54,18 +55,32 @@ function fixture({ on = "machine.box" } = {}) {
     hc: (argv) => { outputs.commands.push(argv); return state.send(); },
     layout: () => ({ id: "panel", children: [{ id: "panel-body", active: state.active }] }),
     notify: (n) => outputs.notices.push(n), panes: () => [shell, worker], openOverlay: spec => outputs.overlays.push(spec),
-    props: () => state.props, EditorState: options => ({ options, release() {} }),
-    run: (...args) => outputs.actions.push(args), setShared: (...args) => outputs.shared.push(args),
-    spaces: () => [space], terminals: () => state.terminalList, window: () => ({ visible: state.visible, platform: state.platform }),
+    props: () => state.props,
+    EditorState: options => ({ options, text: options.value, value() { return this.text; }, set_value(text) { this.text = text; }, release() {} }),
+    closeOverlay: id => outputs.closed.push(id),
+    InputState: options => { const listeners = []; return { options, text: options.value ?? "", listeners, value() { return this.text; }, set_value(text) { this.text = text; },
+      on(event, handler) { listeners.push([event, handler]); return true; }, type(text, cx) { this.text = text; for (const [, handler] of listeners) handler({}, cx); }, release() {} }; },
+    home: () => "/home/u", settings: () => ({}), knownAgents: async () => state.harnessList,
+    appHome: () => "/app", readTextFile: async path => files.get(path) ?? null,
+    writeTextFile: async (path, text, expected) => {
+      if ((files.get(path) ?? null) !== expected) throw new Error("stale");
+      files.set(path, text);
+      return null;
+    },
+    shared: key => sharedValues.get(key), run: (...args) => outputs.actions.push(args),
+    setShared: (...args) => { outputs.shared.push(args); sharedValues.set(...args); },
+    spaces: () => [space, ...state.extraSpaces ?? []], terminals: () => state.terminalList, window: () => ({ visible: state.visible, platform: state.platform }),
   };
-  const cx = { notify() {}, timer: { every() {} }, spawn(task) { outputs.tasks.push(task(cx)); }, write_to_clipboard(text) { outputs.clipboard.push(text); },
+  const timers = [], ticks = [];
+  const cx = { notify() {}, timer: { every(ms, handler) { ticks.push(handler); }, after(ms, handler) { const timer = { ms, handler, cancelled: false, cancel() { this.cancelled = true; } }; timers.push(timer); return timer; } }, spawn(task) { outputs.tasks.push(task(cx)); }, write_to_clipboard(text) { outputs.clipboard.push(text); },
     async sleep() { assert.fail("Unexpected wait for a terminal in the mocked host"); } };
   const flush = async () => { while (outputs.tasks.length) await outputs.tasks.shift(); };
+  const fire = async () => { for (const timer of timers.splice(0)) if (!timer.cancelled) await timer.handler(cx); await flush(); };
   const view = new PullRequest();
   view.init(null, cx);
   const data = { kind: "empty", folder: "/checkout", on: space.machine, branch: "pr-branch" };
   view.current = { loc: location(), data, failed: new Set(), logs: new Map() };
-  return { ...state, state, cx, flush, view, data, saved, pick: { agent, program } };
+  return { ...state, state, cx, flush, fire, ticks, view, data, saved, pick: { agent, program } };
 }
 
 function pullRequest(f) {
@@ -253,7 +268,7 @@ test("previews the exact copyable prompt without queuing an agent", () => {
   const preview = new PullRequest();
   preview.init(null, f.cx);
   assert.equal(preview.promptEditor.options.value, overlay.props.promptPreview);
-  assert.equal(preview.promptEditor.options.readonly, true);
+  assert.equal(preview.promptEditor.options.readonly, false);
   preview.copyPreview(f.cx);
   assert.equal(f.outputs.clipboard[1], overlay.props.promptPreview);
   assert.deepEqual(f.outputs.commands, []);
@@ -436,4 +451,693 @@ test("starts a chosen installed harness in the current worktree with the review 
   assert.ok(task.includes(comment.body));
   assert.deepEqual(JSON.parse(f.saved.get("pr.agent")), [["machine.box/space", "codex"]]);
   assert.deepEqual(f.outputs.commands, []);
+});
+
+test("the board polls only while the Tickets tab is the shown one, and catches up when it is shown again", async () => {
+  const f = fixture();
+  const board = opened(f, { view: "board" });
+  await f.flush();
+  const tick = f.ticks.at(-1);
+  let loads = 0;
+  board.loadBoardNow = () => { loads++; };
+  f.space.tabs = [{ id: "t1", name: "shell", active: true }, { id: "t2", name: "Tickets", active: false }];
+  board.boardDue = 0;
+  tick(f.cx);
+  assert.equal(loads, 0);
+  f.space.tabs[0].active = false;
+  f.space.tabs[1].active = true;
+  tick(f.cx);
+  assert.equal(loads, 1);
+  board.boardDue = Date.now() + 100000;
+  tick(f.cx);
+  assert.equal(loads, 1);
+  f.state.visible = false;
+  board.boardDue = 0;
+  tick(f.cx);
+  assert.equal(loads, 1);
+  delete f.space.tabs;
+});
+
+test("a branch linked to a ticket gets the PR footer in the create prompt, and nothing is posted by Herdr", async () => {
+  const f = fixture();
+  const data = { ...f.data, commonDir: "/checkout/.git", templates: [] };
+  f.view.current.data = data;
+  f.view.config = { ...f.view.config, branch: { ...f.view.config.branch, footer: "Closes {key}" } };
+  const plain = () => { f.view.send(data, { create: true }, null, f.cx); return f.outputs.clipboard.at(-1); };
+  const without = plain();
+  assert.ok(!without.includes("End the description"));
+  assert.match(without, /^Open a draft GitHub pull request/);
+  const key = JSON.stringify(["machine.box", "/checkout/.git"]);
+  f.sharedValues.set("tickets.data", { [key]: { entries: [{ conn: "t", key: "ENG-7", branch: "pr-branch" }, { conn: "t", key: "bad key", branch: "other" }] } });
+  const withKey = plain();
+  assert.match(withKey, /\n\nEnd the description with this line, as written: Closes ENG-7\n\nCreate it with `gh pr create --draft`/);
+  f.view.config.branch.footer = "";
+  assert.equal(plain(), without);
+  f.view.config.branch.footer = "Closes {key}";
+  f.sharedValues.set("tickets.data", { [key]: { entries: [{ conn: "t", key: "bad key", branch: "pr-branch" }] } });
+  assert.equal(plain(), without);
+  assert.deepEqual(f.outputs.calls.filter(([cmd]) => cmd === "gh"), []);
+  await f.flush();
+});
+
+const SENT_FILE ="/app/data/pull-request-integrations/sent-prompts.json";
+
+function previewed(f, selection) {
+  const { data } = pullRequest(f);
+  data.pr.author = { login: "owner" };
+  const comment = { id: "thread", source: "review-thread", reviewState: "COMMENTED", author: "reviewer", body: "Fix the guard" };
+  data.comments = [comment];
+  f.view.previewPrompt(data, selection ?? { comments: [comment] }, f.cx);
+  const overlay = f.outputs.overlays.at(-1);
+  f.state.props = { ...overlay.props, overlay: "overlay-1" };
+  const dialog = new PullRequest();
+  dialog.init(null, f.cx);
+  return { data, overlay, dialog };
+}
+
+test("the edited preview text is what the agent receives, through the opening copy's queue", async () => {
+  const f = fixture();
+  f.agent.status = "idle";
+  const { data, overlay, dialog } = previewed(f);
+  assert.match(overlay.props.promptId, /^preview-/);
+  dialog.promptEditor.set_value("Please only fix the guard.");
+  dialog.sendPreview(f.cx);
+  assert.deepEqual(f.sharedValues.get("prompt.outbox"), { id: overlay.props.promptId, text: "Please only fix the guard." });
+  assert.deepEqual(f.outputs.commands, []);
+
+  f.view.collectOutbox(f.cx);
+  await f.flush();
+  assert.equal(f.sharedValues.get("prompt.outbox"), null);
+  assert.deepEqual(f.outputs.commands, [["send", "--json", "--if", "idle", "--", f.agent.address, "Please only fix the guard."]]);
+  assert.equal(f.view.actionNote, "Sent to Claude Code");
+  f.view.collectOutbox(f.cx);
+  await f.flush();
+  assert.equal(f.outputs.commands.length, 1);
+  const log = JSON.parse(f.files.get(SENT_FILE));
+  const [entries] = Object.values(log);
+  assert.deepEqual(entries.map(e => [e.text, e.how, e.agent]), [["Please only fix the guard.", "sent", "Claude Code"]]);
+  assert.equal(f.view.lastSent(data).text, "Please only fix the guard.");
+  assert.ok([...f.files.keys()].every(path => path.startsWith("/app/data/pull-request-integrations/")));
+});
+
+test("a busy agent keeps the edited text queued and an outbox for another preview is ignored", async () => {
+  const f = fixture();
+  const { dialog } = previewed(f);
+  dialog.promptEditor.set_value("Edited");
+  dialog.sendPreview(f.cx);
+  f.view.collectOutbox(f.cx);
+  await f.flush();
+  assert.match(f.view.actionNote, /Queued for Claude Code/);
+  assert.equal(f.view.pending.get(f.agent.address)[0].task, "Edited");
+  f.sharedValues.set("prompt.outbox", { id: "preview-unknown", text: "Other copy" });
+  f.view.collectOutbox(f.cx);
+  assert.equal(f.view.pending.get(f.agent.address).length, 1);
+  assert.equal(f.sharedValues.get("prompt.outbox").id, "preview-unknown");
+});
+
+test("Reset restores the generated prompt, Copy takes the edit, and empty or oversized text is not sent", async () => {
+  const f = fixture();
+  const { overlay, dialog } = previewed(f);
+  dialog.promptEditor.set_value("changed");
+  dialog.copyPreview(f.cx);
+  assert.equal(f.outputs.clipboard.at(-1), "changed");
+  dialog.resetPreview(f.cx);
+  assert.equal(dialog.promptEditor.value(), overlay.props.promptPreview);
+  for (const [text, note] of [["   ", /empty/], ["x".repeat(30081), /longer than 30080/]]) {
+    f.view.previews.set(overlay.props.promptId, { data: f.view.current.data, selection: {} });
+    f.sharedValues.set("prompt.outbox", { id: overlay.props.promptId, text });
+    f.view.collectOutbox(f.cx);
+    assert.match(f.view.actionNote, note);
+  }
+  assert.deepEqual(f.outputs.commands, []);
+  assert.equal(f.view.pending.size, 0);
+});
+
+test("a copied prompt and a new agent tab are logged, and the sent prompt can be viewed", async () => {
+  const f = fixture();
+  const { data } = pullRequest(f);
+  const feedback = { id: "t", source: "review-thread", reviewState: "COMMENTED", author: "reviewer", body: "Fix it" };
+  data.pr.author = { login: "owner" };
+  data.comments = [feedback];
+  f.view.send(data, { comments: [feedback] }, null, f.cx);
+  await f.flush();
+  const copied = f.outputs.clipboard[0];
+  const program = { key: "codex", name: "Codex", run: ["codex"], installed: true };
+  f.view.send(data, { comments: [feedback] }, { program }, f.cx);
+  await f.flush();
+  const [entries] = Object.values(JSON.parse(f.files.get(SENT_FILE)));
+  assert.deepEqual(entries.map(e => [e.how, e.text]), [["copied", copied], ["started", copied]]);
+  f.view.viewSent(data, f.cx);
+  const overlay = f.outputs.overlays.at(-1);
+  assert.deepEqual([overlay.props.promptReadonly, overlay.props.promptPreview], [true, copied]);
+  f.state.props = overlay.props;
+  const viewer = new PullRequest();
+  viewer.init(null, f.cx);
+  assert.equal(viewer.promptEditor.options.readonly, true);
+  for (let i = 0; i < 22; i++) f.view.recordSent(data, `again ${i}`, "copied", null, f.cx);
+  await f.flush();
+  assert.equal(Object.values(JSON.parse(f.files.get(SENT_FILE)))[0].length, 20);
+});
+
+test("a personal template changes the prompt that is previewed and sent, and a broken one falls back", async () => {
+  const f = fixture();
+  const { data } = pullRequest(f);
+  data.templates = [];
+  f.files.set("/app/data/pull-request-integrations/prompts/create.md", "Open a PR for {{branch}} please");
+  f.view.prime(data, null, f.cx);
+  await f.flush();
+  f.view.send(data, { create: true }, null, f.cx);
+  assert.equal(f.outputs.clipboard.at(-1), "Open a PR for \"pr-branch\" please");
+  f.files.set("/app/data/pull-request-integrations/prompts/create.md", "{{#oops}}");
+  f.view.templates.clear();
+  f.view.prime(data, null, f.cx);
+  await f.flush();
+  f.view.send(data, { create: true }, null, f.cx);
+  assert.match(f.outputs.clipboard.at(-1), /^Open a draft GitHub pull request/);
+  assert.match(f.view.actionNote, /Prompt copied|built-in wording/);
+});
+
+test("a GitLab merge request is drawn and prompted in its own words", () => {
+  const f = fixture();
+  const data = { ...f.data, kind: "pr", hostKind: "gitlab", host: "GitLab", noun: "merge request", ref: "!", createCommand: "glab mr create --draft",
+    pr: { number: 7, url: "https://gitlab.com/g/p/-/merge_requests/7", author: { login: "owner" } }, repo: "g/p", checks: [{ name: "build", status: "failed" }] };
+  f.view.current.data = data;
+  f.view.send(data, { checks: data.checks }, null, f.cx);
+  assert.match(f.outputs.clipboard.at(-1), /^Address the following failing checks for merge request !7\.\n\nhttps:\/\/gitlab\.com\/g\/p\/-\/merge_requests\/7\n\nUse the quoted GitLab text/);
+});
+
+const DIR = "/app/data/pull-request-integrations";
+
+function opened(f, props) {
+  f.state.props = props;
+  const view = new PullRequest();
+  view.init(null, f.cx);
+  return view;
+}
+
+test("the Integrations and Tickets tabs draw every section without a bad child", async () => {
+  const f = fixture();
+  const widget = new Proxy({}, { get: (target, key) => key === "when" ? (on, render) => { if (on) render(widget); return widget; }
+    : key === "children" ? (values) => { values.forEach(value => assert.ok(value === widget || typeof value === "string")); return widget; }
+    : key === "child" ? (value) => { assert.ok(value === widget || typeof value === "string", "Expected a valid Herdr child"); return widget; } : () => widget });
+  const host = globalThis[Symbol.for(symbol)];
+  for (const name of ["div", "svg", "image", "h_flex", "v_flex", "Input", "Editor"]) host[name] = () => widget;
+  const theme = new Proxy({}, { get: () => "#333333" });
+  const { drawSettings } = await import("./settings.js");
+  const { drawBoard } = await import("./board.js");
+  const view = opened(f, { view: "settings" });
+  await f.flush();
+  view.config = { ...view.config, connections: [{ id: "gh", kind: "github", role: "both", name: "GH" }, { id: "gl", kind: "gitlab", role: "host", name: "GL" },
+    { id: "l", kind: "local", role: "tracker", name: "L" }, { id: "c", kind: "command", role: "tracker", name: "C", canCreate: true }] };
+  view.repoNow = { key: "k", folder: "/r", hash: "0".repeat(16), detect: { host: "github", hostname: "github.com", trackers: ["gh"] } };
+  for (const section of ["connections", "repos", "status", "branch", "prompts"]) {
+    view.section = section;
+    assert.equal(drawSettings(view, theme), widget);
+  }
+  const board = opened(f, { view: "board" });
+  const entry = { conn: "c", ticket: { key: "ENG-1", title: "One", status: "Todo", labels: [] }, branch: "ENG-1-x", pr: { number: 3 }, column: "review" };
+  for (const state of [null, { kind: "remote" }, { kind: "ok", trackers: [], columns: {}, errors: [] },
+    { kind: "ok", canCreate: true, trackers: [{ id: "c" }], errors: [{ name: "C", message: "down" }],
+      columns: { todo: [], progress: [], review: [entry], done: [], untracked: [{ branch: "x", pr: null }, { branch: "y", pr: { number: 2, title: "T", url: "https://github.com/o/r/pull/2" } }] } }]) {
+    board.board = state;
+    board.creating = Boolean(state?.canCreate);
+    assert.equal(drawBoard(board, theme), widget);
+  }
+});
+
+test("Edit template opens Integrations on the Prompts section for that template", () => {
+  const f = fixture();
+  const { dialog } = previewed(f);
+  assert.equal(dialog.promptTemplate, "fix");
+  dialog.editTemplate(f.cx);
+  assert.deepEqual(f.outputs.actions.at(-1), ["tab.new", { name: "Integrations", mod: "pull-request", props: { view: "settings", section: "prompts", template: "fix" } }]);
+  assert.deepEqual(f.outputs.closed, ["overlay-1"]);
+  const created = fixture();
+  const again = previewed(created, { create: true });
+  assert.equal(again.dialog.promptTemplate, "create");
+});
+
+test("settings save themselves 300 ms after the last change and tell other copies", async () => {
+  const f = fixture();
+  const view = opened(f, { view: "settings" });
+  await f.flush();
+  const github = view.field("probe", "", () => {});
+  assert.ok(github);
+  view.edit(f.cx, data => ({ ...data, connections: [{ id: "gitlab-1", kind: "gitlab", role: "both", name: "GitLab" }] }));
+  view.field("gitlab-1.host", "", (data, value) => ({ ...data, connections: data.connections.map(c => ({ ...c, host: value })) })).type("git.corp.example", f.cx);
+  assert.equal(view.config.connections[0].host, "git.corp.example");
+  assert.equal(f.files.has(`${DIR}/integrations.json`), false);
+  assert.equal(view.settingsNote, "Saving…");
+  await f.fire();
+  const saved = JSON.parse(f.files.get(`${DIR}/integrations.json`));
+  assert.deepEqual(saved.connections, [{ id: "gitlab-1", kind: "gitlab", role: "both", name: "GitLab", host: "git.corp.example" }]);
+  assert.equal(f.sharedValues.get("integrations.rev"), 1);
+  assert.equal(view.settingsNote, null);
+  // Another copy saved first: the stale write is retried on what is there now.
+  f.files.set(`${DIR}/integrations.json`, JSON.stringify({ ...saved, branch: { ...saved.branch, footer: "Fixes {key}" } }));
+  view.edit(f.cx, data => ({ ...data, connections: [...data.connections, { id: "local-1", kind: "local", role: "tracker", name: "Notes" }] }));
+  await f.fire();
+  const merged = JSON.parse(f.files.get(`${DIR}/integrations.json`));
+  assert.deepEqual([merged.connections.length, merged.branch.footer], [2, "Fixes {key}"]);
+  assert.ok([...f.files.keys()].every(path => path.startsWith(`${DIR}/`)));
+});
+
+test("a template saved in Integrations is what the Pull Requests panel then uses", async () => {
+  const f = fixture();
+  const view = opened(f, { view: "settings", template: "create" });
+  await f.flush();
+  assert.equal(view.promptEdit.id, "create");
+  assert.match(view.promptEdit.editor.value(), /^Open a draft \{\{host\}\}/);
+  view.promptEdit.editor.set_value("Please open a PR for {{branch}}.");
+  view.saveTemplate(f.cx);
+  await f.flush();
+  assert.equal(f.files.get(`${DIR}/prompts/create.md`), "Please open a PR for {{branch}}.");
+  assert.equal(f.sharedValues.get("integrations.rev"), 1);
+  const panel = f.view, { data } = pullRequest(f);
+  data.templates = [];
+  panel.prime(data, null, f.cx);
+  await f.flush();
+  panel.send(data, { create: true }, null, f.cx);
+  assert.equal(f.outputs.clipboard.at(-1), "Please open a PR for \"pr-branch\".");
+  view.resetTemplate(f.cx);
+  await f.flush();
+  assert.equal(f.files.get(`${DIR}/prompts/create.md`), "");
+  f.sharedValues.set("integrations.rev", 2);
+  panel.prime(data, null, f.cx);
+  await f.flush();
+  panel.send(data, { create: true }, null, f.cx);
+  assert.match(f.outputs.clipboard.at(-1), /^Open a draft GitHub pull request/);
+});
+
+test("the board reads trackers, links branches and moves a ticket once when its PR opens", async () => {
+  const f = fixture();
+  const key = JSON.stringify([f.space.machine, "/checkout/.git"]);
+  f.files.set(`${DIR}/integrations.json`, JSON.stringify({ version: 1, connections: [{ id: "t", kind: "command", role: "tracker", name: "Tracker", command: "/opt/t", keyPattern: "^[A-Z]+-\\d+$" }],
+    repos: { [key]: { tickets: ["t"], scope: {}, host: null } }, statusMap: { t: { writeBack: true, onPr: "In Review" } }, branch: {} }));
+  const tracker = [];
+  f.state.git = async argv => argv[0] === "rev-parse" ? ok("/checkout\n/checkout/.git\n") : argv[0] === "remote" ? ok("origin\tgit@github.com:o/r.git (fetch)\n") : ok("main\nENG-1-start\n");
+  f.state.gh = async () => ok(JSON.stringify([{ number: 4, headRefName: "ENG-1-start", state: "OPEN", url: "https://github.com/o/r/pull/4", title: "x" }]));
+  const exec = globalThis[Symbol.for(symbol)].exec;
+  globalThis[Symbol.for(symbol)].exec = (cmd, argv, opts) => {
+    if (cmd !== "/opt/t") return exec(cmd, argv, opts);
+    tracker.push(argv);
+    return Promise.resolve(ok(argv[0] === "list" ? JSON.stringify([{ key: "ENG-1", title: "One", status: "Todo" }]) : ""));
+  };
+  const board = opened(f, { view: "board" });
+  await f.flush();
+  board.config = await board.integrations.load();
+  board.loadBoardNow(f.cx, true);
+  await f.flush();
+  assert.deepEqual(board.board.columns.review.map(e => [e.ticket.key, e.pr.number, e.branch]), [["ENG-1", 4, "ENG-1-start"]]);
+  assert.deepEqual(tracker.filter(a => a[0] === "move"), [["move", "ENG-1", "In Review"]]);
+  assert.equal(JSON.parse(f.files.get(`${DIR}/ticket-links.json`))[key]["ENG-1-start"].column, "review");
+  board.loadBoardNow(f.cx, true);
+  await f.flush();
+  assert.equal(tracker.filter(a => a[0] === "move").length, 1);
+  board.selectTicket(board.board.columns.review[0], f.cx);
+  assert.deepEqual(f.sharedValues.get("tickets.selected")[key], { conn: "t", key: "ENG-1", branch: "ENG-1-start" });
+  assert.deepEqual(f.outputs.actions.slice(-2), [["layout.select", { stack: "panel-body", child: "ticket" }], ["layout.show", { id: "panel" }]]);
+  assert.ok([...f.files.keys()].every(path => path.startsWith(`${DIR}/`)));
+});
+
+const TRACKER = { id: "t", kind: "command", role: "tracker", name: "Tracker", command: "/opt/t", keyPattern: "^[A-Z]+-\\d+$" };
+
+function withTracker(f, extra = {}) {
+  const calls = [];
+  const exec = globalThis[Symbol.for(symbol)].exec;
+  globalThis[Symbol.for(symbol)].exec = (cmd, argv, opts) => {
+    if (cmd !== "/opt/t") return exec(cmd, argv, opts);
+    calls.push(argv);
+    return Promise.resolve(argv[0] === "list" ? json([{ key: "ENG-1", title: "One", status: "Todo" }, { key: "ENG-2", title: "Two", status: "Todo" }]) : ok(""));
+  };
+  f.files.set(`${DIR}/integrations.json`, JSON.stringify({ version: 1, connections: [{ ...TRACKER, canCreate: true }], repos: {}, statusMap: { t: { onStart: "Doing", onMerge: "Shipped" } }, branch: {}, ...extra }));
+  return calls;
+}
+const json = (value) => ok(JSON.stringify(value));
+
+test("the ticket panel reads the ticket's own worktree, hands its prompt the ticket, and merges with the F5 extras", async () => {
+  const f = fixture();
+  const calls = withTracker(f);
+  f.state.active = "ticket";
+  f.state.extraSpaces = [{ id: "machine.box/wt", machine: "machine.box", folder: "/wt", branch: "ENG-1-x" }];
+  const key = JSON.stringify(["machine.box", "/checkout"]);
+  f.sharedValues.set("tickets.selected", { [key]: { conn: "t", key: "ENG-1", branch: "ENG-1-x" } });
+  f.sharedValues.set("tickets.data", { [key]: { entries: [{ conn: "t", key: "ENG-1", title: "One \"quoted\"", status: "Doing", url: "https://t.example/ENG-1", branch: "ENG-1-x", column: "review", pr: { number: 14 } }] } });
+  const view = opened(f, { view: "ticket" });
+  await f.flush();
+  const pr = { number: 14, url: "https://github.com/owner/repo/pull/14", state: "OPEN", isDraft: false, reviewDecision: "APPROVED", mergeable: "MERGEABLE", baseRefName: "main",
+    headRefOid: "a".repeat(40), mergeStateStatus: "CLEAN", statusCheckRollup: [{ state: "SUCCESS" }], author: { login: "owner" }, title: "T" };
+  const read = [];
+  view.read = async (loc) => { read.push(loc); return { kind: "pr", folder: "/wt", on: "machine.box", branch: "ENG-1-x", pr, repo: "owner/repo", checks: checksOf(pr.statusCheckRollup),
+    loadComments: async () => ({ comments: [], merge: { method: "SQUASH", canMerge: true, canAuto: false, queue: false, queued: false } }) }; };
+  view.syncTicket(f.cx);
+  await f.flush();
+  view.syncTicket(f.cx);
+  await f.flush();
+  assert.deepEqual(read[0], { cwd: "/wt", on: "machine.box", space: "machine.box/wt", branch: "ENG-1-x" });
+  assert.equal(view.current.data.ticket.key, "ENG-1");
+  assert.equal(view.ticketSpace, "machine.box/wt");
+  view.goToWorktree(f.cx);
+  assert.deepEqual(f.outputs.actions.at(-1), ["space.select", { id: "machine.box/wt" }]);
+  // F4: the prompt carries the ticket, quoted on one line
+  view.send(view.current.data, { checks: [{ name: "unit", status: "failed" }] }, null, f.cx);
+  assert.match(f.outputs.clipboard.at(-1), /\n\nTicket ENG-1: "One \\"quoted\\""\n\nUse the quoted GitHub text/);
+  // F5: merge deletes the branch, moves the ticket to Done and offers worktree removal
+  view.mergeOptions.removeWorktree = true;
+  const data = view.current.data;
+  data.merge = { method: "SQUASH", canMerge: true, canAuto: false, queue: false, queued: false };
+  data.comments = [];
+  const action = mergeAction(data);
+  assert.equal(action.kind, "merge");
+  f.state.gh = async argv => ok(argv[0] === "api" ? JSON.stringify(mergeSettings(data, pr)) : argv[1] === "view" ? JSON.stringify(pr) : "merged\n");
+  view.mergeConfirmation = action.key;
+  view.merge(data, action, f.cx);
+  await f.flush();
+  const merged = f.outputs.calls.find(([cmd, argv]) => cmd === "gh" && argv[1] === "merge");
+  assert.deepEqual(merged[1], ["pr", "merge", "14", "--repo", "github.com/owner/repo", "--match-head-commit", "a".repeat(40), "--squash", "--delete-branch"]);
+  assert.deepEqual(calls.filter(argv => argv[0] === "move"), [["move", "ENG-1", "Shipped"]]);
+  assert.deepEqual(f.outputs.overlays.at(-1), { mod: "agents-servers", kind: "dialog", width: 440, height: 260, props: { removeWorktree: { space: "machine.box/wt" } } });
+  assert.match(view.actionNote, /ENG-1 moved to Shipped/);
+});
+
+test("a capped prompt can be previewed and sent back unchanged", async () => {
+  const f = fixture();
+  f.agent.status = "idle";
+  const { data } = pullRequest(f);
+  data.pr.author = { login: "owner" };
+  const comments = Array.from({ length: 8 }, (_, i) => ({ id: `c${i}`, source: "review-thread", reviewState: "COMMENTED", author: "rev", body: "y".repeat(6000) }));
+  data.comments = comments;
+  f.view.previewPrompt(data, { comments }, f.cx);
+  const overlay = f.outputs.overlays.at(-1);
+  f.state.props = { ...overlay.props, overlay: "overlay-1" };
+  const dialog = new PullRequest();
+  dialog.init(null, f.cx);
+  const text = dialog.promptEditor.value();
+  assert.ok(text.length > 30000 && text.endsWith("Additional details are in the pull request."));
+  dialog.sendPreview(f.cx);
+  f.view.collectOutbox(f.cx);
+  await f.flush();
+  assert.doesNotMatch(f.view.actionNote ?? "", /nothing was sent/);
+  assert.equal(f.outputs.commands.at(-1).at(-1), text);
+});
+
+test("a sign-in problem on GitLab names glab, not gh", async () => {
+  const f = fixture();
+  const item = { loc: f.view.current.loc, data: null, failed: new Set(), logs: new Map() };
+  f.view.finish(item, { kind: "auth", hostKind: "gitlab", noun: "merge request", host: "GitLab" });
+  assert.deepEqual([item.data.kind, item.data.hostKind], ["auth", "gitlab"]);
+  const rendered = [];
+  const widget = new Proxy({}, { get: (target, key) => key === "when" ? (on, render) => { if (on) render(widget); return widget; }
+    : key === "child" ? (value) => { if (typeof value === "string") rendered.push(value); return widget; } : key === "children" ? () => widget : () => widget });
+  const host = globalThis[Symbol.for(symbol)];
+  for (const name of ["div", "svg", "image", "h_flex", "v_flex"]) host[name] = () => widget;
+  const theme = new Proxy({}, { get: () => "#333" });
+  draw(f.view, theme, item);
+  assert.ok(rendered.some(line => line.includes("Run glab auth login")), rendered.join("|"));
+  assert.ok(!rendered.some(line => line.includes("gh auth login")));
+});
+
+test("an automation whose worktree is gone is paused once, with one failed run and one notice", async () => {
+  const f = fixture();
+  const cron = { id: "w", name: "Wt", kind: "command", command: "x", folder: "/checkout", on: null, where: "worktree:gone", trigger: { cron: "* * * * *" }, overlap: "skip", notify: true };
+  f.files.set(`${DIR}/automations.json`, JSON.stringify([cron]));
+  f.state.git = async () => ok("worktree /checkout\nbranch refs/heads/main\n");
+  const host = globalThis[Symbol.for(symbol)];
+  host.hc = async () => ok("{}");
+  host.notify = (n) => f.outputs.notices.push(n);
+  const view = opened(f, { view: "scheduler" });
+  await f.flush();
+  for (let i = 0; i < 3; i++) { view.lastTick = Date.now() - 61000; view.schedulerTick(f.cx); await f.flush(); }
+  const runs = JSON.parse(f.files.get(`${DIR}/automation-runs.json`)).w;
+  assert.deepEqual(runs.map(r => [r.status, r.note]), [["failed", "Worktree gone: pick another"]]);
+  assert.equal(f.outputs.notices.length, 1);
+  const saved = JSON.parse(f.files.get(`${DIR}/automations.json`))[0];
+  assert.deepEqual([saved.paused, saved.note], [true, "Worktree gone: pick another"]);
+  // resuming clears the note
+  const panel = opened(f, { view: "automations" });
+  await f.flush();
+  panel.pauseAuto(panel.autoList[0], f.cx);
+  await f.flush();
+  const resumed = JSON.parse(f.files.get(`${DIR}/automations.json`))[0];
+  assert.deepEqual([resumed.paused, resumed.note], [undefined, undefined]);
+});
+
+test("write-back for review and for merge both run, each once", async () => {
+  const f = fixture();
+  const calls = withTracker(f, { statusMap: { t: { writeBack: true, onPr: "In Review", onMerge: "Shipped" } } });
+  const board = opened(f, { view: "board" });
+  await f.flush();
+  board.config = await board.integrations.load();
+  const ticket = { key: "ENG-1", title: "One", status: "Doing" };
+  const view = (column, state) => ({ repoKey: "K", folder: "/checkout", columns: { review: [], done: [], [column]: [{ conn: "t", ticket, branch: "b", pr: { number: 1, state } }] } });
+  await board.writeBack(view("review", "OPEN"), {}, { on: null });
+  await board.writeBack(view("review", "OPEN"), { K: { b: { conn: "t", key: "ENG-1", column: "review" } } }, { on: null });
+  await board.writeBack(view("done", "MERGED"), { K: { b: { conn: "t", key: "ENG-1", column: "review" } } }, { on: null });
+  await board.writeBack(view("done", "MERGED"), { K: { b: { conn: "t", key: "ENG-1", column: "done" } } }, { on: null });
+  assert.deepEqual(calls.filter(argv => argv[0] === "move"), [["move", "ENG-1", "In Review"], ["move", "ENG-1", "Shipped"]]);
+});
+
+test("the ticket panel follows the repo of the focused pane and refuses another repo's worktree", async () => {
+  const f = fixture();
+  const exec = globalThis[Symbol.for(symbol)].exec;
+  globalThis[Symbol.for(symbol)].exec = (cmd, argv, opts) => cmd === "git" && argv.includes("--git-common-dir") ? Promise.resolve(ok(`${opts.cwd}/.git\n`)) : exec(cmd, argv, opts);
+  f.state.active = "ticket";
+  f.shell.cwd = "/a";
+  const view = opened(f, { view: "ticket" });
+  await f.flush();
+  const keyA = JSON.stringify(["machine.box", "/a/.git"]), keyB = JSON.stringify(["machine.box", "/b/.git"]);
+  view.syncTicket(f.cx);
+  await f.flush();
+  assert.equal(view.ticketRepoKey, keyA);
+  f.shell.cwd = "/b";
+  view.syncTicket(f.cx);
+  await f.flush();
+  assert.equal(view.ticketRepoKey, keyB);
+  // a worktree whose branch has the ticket's name, but which belongs to another repository, is not shown
+  f.state.extraSpaces = [{ id: "machine.box/wt", machine: "machine.box", folder: "/wt", branch: "ENG-1-x" }];
+  f.sharedValues.set("tickets.selected", { [keyB]: { conn: "t", key: "ENG-1", branch: "ENG-1-x" } });
+  f.sharedValues.set("tickets.data", { [keyB]: { entries: [{ conn: "t", key: "ENG-1", title: "One", branch: "ENG-1-x", pr: { number: 1 } }] } });
+  view.read = async () => ({ kind: "pr", folder: "/wt", on: "machine.box", branch: "ENG-1-x", commonDir: "/elsewhere/.git", pr: { number: 1, state: "OPEN" }, checks: [], repo: "o/r" });
+  view.syncTicket(f.cx);
+  await f.flush();
+  assert.equal(view.current, null);
+  assert.match(view.ticketNote, /another repository/);
+});
+
+test("a git failure while finding the repo does not leave the ticket panel stuck", async () => {
+  const f = fixture();
+  const exec = globalThis[Symbol.for(symbol)].exec;
+  globalThis[Symbol.for(symbol)].exec = (cmd, argv, opts) => opts.cwd === "/gone" ? Promise.reject(new Error("cwd is gone")) : exec(cmd, argv, opts);
+  f.state.active = "ticket";
+  f.shell.cwd = "/gone";
+  const view = opened(f, { view: "ticket" });
+  await f.flush();
+  view.syncTicket(f.cx);
+  await f.flush();
+  assert.equal(view.ticketResolving, false);
+  assert.equal(view.ticketRepoKey, null);
+  f.shell.cwd = "/checkout";
+  view.syncTicket(f.cx);
+  await f.flush();
+  assert.equal(view.ticketRepoKey, JSON.stringify(["machine.box", "/checkout"]));
+});
+
+test("a branch name shared by two repositories shows the worktree of the right one", async () => {
+  const f = fixture();
+  const exec = globalThis[Symbol.for(symbol)].exec;
+  globalThis[Symbol.for(symbol)].exec = (cmd, argv, opts) => cmd === "git" && argv.includes("--git-common-dir") ? Promise.resolve(ok("/a/.git\n")) : exec(cmd, argv, opts);
+  f.state.active = "ticket";
+  const view = opened(f, { view: "ticket" });
+  await f.flush();
+  view.syncTicket(f.cx);
+  await f.flush();
+  const key = JSON.stringify(["machine.box", "/a/.git"]);
+  assert.equal(view.ticketRepoKey, key);
+  f.state.extraSpaces = [{ id: "machine.box/other", machine: "machine.box", folder: "/other", branch: "ENG-1-x" }, { id: "machine.box/mine", machine: "machine.box", folder: "/mine", branch: "ENG-1-x" }];
+  f.sharedValues.set("tickets.selected", { [key]: { conn: "t", key: "ENG-1", branch: "ENG-1-x" } });
+  f.sharedValues.set("tickets.data", { [key]: { entries: [{ conn: "t", key: "ENG-1", title: "One", branch: "ENG-1-x", pr: { number: 1 } }] } });
+  const reads = [];
+  view.read = async (loc) => { reads.push(loc.cwd); return { kind: "empty", folder: loc.cwd, on: "machine.box", branch: "ENG-1-x", commonDir: loc.cwd === "/mine" ? "/a/.git" : "/b/.git" }; };
+  view.syncTicket(f.cx);
+  await f.flush();
+  assert.deepEqual(reads, ["/other", "/mine"]);
+  assert.equal(view.current.loc.cwd, "/mine");
+  assert.equal(view.ticketSpace, "machine.box/mine");
+  assert.equal(view.ticketNote, null);
+});
+
+test("auto-merge and the merge queue do not move the ticket or offer worktree removal; a real merge does", async () => {
+  const f = fixture();
+  const calls = withTracker(f);
+  f.state.extraSpaces = [];
+  const view = opened(f, { view: "ticket" });
+  await f.flush();
+  view.ticketItem = { selected: { conn: "t", key: "ENG-1" } };
+  view.current = { loc: { cwd: "/wt", on: null, space: "s9" }, data: {} };
+  const data = { folder: "/wt", on: null, pr: { number: 14 } };
+  const extras = { moveDone: true, removeWorktree: true };
+  for (const kind of ["auto", "queue"]) assert.equal(await view.afterMerge(data, extras, { kind }), "Will move to Done when it merges");
+  assert.equal(await view.afterMerge(data, { moveDone: false, removeWorktree: true }, { kind: "auto" }), null);
+  assert.deepEqual(calls.filter(argv => argv[0] === "move"), []);
+  assert.equal(f.outputs.overlays.length, 0);
+  assert.match(await view.afterMerge(data, extras, { kind: "merge" }), /ENG-1 moved to Shipped/);
+  assert.deepEqual(calls.filter(argv => argv[0] === "move"), [["move", "ENG-1", "Shipped"]]);
+  assert.equal(f.outputs.overlays.length, 1);
+});
+
+test("Start creates the worktree and space first and keeps them when the tracker fails", async () => {
+  const f = fixture();
+  withTracker(f);
+  const git = [];
+  f.state.git = async argv => { git.push(argv); return argv[0] === "rev-parse" && argv[3]?.startsWith("refs/heads/") ? { code: 1, stdout: "", stderr: "" } : ok("abc\n"); };
+  const exec = globalThis[Symbol.for(symbol)].exec;
+  globalThis[Symbol.for(symbol)].exec = (cmd, argv, opts) => cmd === "/opt/t" && argv[0] === "move" ? Promise.resolve({ code: 1, stdout: "", stderr: "no state Doing" }) : cmd === "/opt/t" ? Promise.resolve(ok("")) : exec(cmd, argv, opts);
+  const view = opened(f, { view: "start", start: { ticket: { key: "ENG-1", title: "Login redirect", body: "Details", status: "Todo" }, conn: "t",
+    repo: { folder: "/checkout", on: "machine.box", key: "K", name: "repo", commonDir: "/checkout/.git" } } });
+  await f.flush();
+  assert.equal(view.startState.ready, true);
+  assert.equal(view.startBranch.value(), "eng-1-login-redirect");
+  assert.equal(view.startState.agentKey, "claude");
+  assert.match(view.startEditor.value(), /^Start work on ticket ENG-1: "Login redirect"/);
+  view.startEditor.set_value("Edited start prompt");
+  view.beginStart(f.cx);
+  await f.flush();
+  assert.deepEqual(view.startState.steps.map(s => [s.id, s.ok]), [["worktree", true], ["space", true], ["move", false], ["link", true]]);
+  assert.ok(git.some(argv => argv[0] === "worktree" && argv.join(" ") === "worktree add --no-track -b eng-1-login-redirect /home/u/.herdr/worktrees/repo/eng-1-login-redirect abc"));
+  const [, space] = f.outputs.actions.find(([name]) => name === "space.new");
+  assert.deepEqual(space, { name: "ENG-1 Login redirect", folder: "/home/u/.herdr/worktrees/repo/eng-1-login-redirect", machine: "machine.box", argv: ["claude"], task: "Edited start prompt" });
+  assert.equal(JSON.parse(f.files.get(`${DIR}/ticket-links.json`)).K["eng-1-login-redirect"].key, "ENG-1");
+  assert.ok(f.sharedValues.get("tickets.refresh") > 0);
+  assert.equal(view.startState.finished, true);
+});
+
+test("untracked work can be linked to a ticket, or made into one", async () => {
+  const f = fixture();
+  const calls = withTracker(f);
+  f.state.git = async argv => argv[0] === "rev-parse" ? ok("/checkout\n/checkout/.git\n") : argv[0] === "remote" ? ok("origin\tgit@github.com:o/r.git (fetch)\n") : ok("main\nspike\n");
+  f.state.gh = async () => ok(JSON.stringify([{ number: 9, headRefName: "spike", state: "OPEN", url: "https://github.com/o/r/pull/9", title: "Spike" }]));
+  const board = opened(f, { view: "board" });
+  await f.flush();
+  board.config = await board.integrations.load();
+  board.config.repos[JSON.stringify(["machine.box", "/checkout/.git"])] = { tickets: ["t"], scope: {}, host: null };
+  board.loadBoardNow(f.cx, true);
+  await f.flush();
+  assert.deepEqual(board.board.columns.untracked.map(e => e.branch), ["spike"]);
+  board.startLink("spike", f.cx);
+  board.linkField().set_value("two");
+  assert.deepEqual(board.linkResults().map(e => e.ticket.key), ["ENG-2"]);
+  board.linkTo(board.linkResults()[0], f.cx);
+  await f.flush();
+  const links = JSON.parse(f.files.get(`${DIR}/ticket-links.json`));
+  assert.deepEqual(Object.values(links)[0].spike, { conn: "t", key: "ENG-2", column: "" });
+  assert.deepEqual(board.board.columns.review.map(e => [e.ticket.key, e.branch, e.pr.number]), [["ENG-2", "spike", 9]]);
+  assert.deepEqual(board.board.columns.untracked, []);
+  assert.equal(board.canCreateFromPr(), true);
+  const [again] = [{ branch: "spike", pr: { number: 9, title: "Spike", url: "https://github.com/o/r/pull/9" } }];
+  board.createFromPr(again, f.cx);
+  await f.flush();
+  assert.deepEqual(calls.find(argv => argv[0] === "create"), ["create", "--title", "Spike", "--body", "Created from https://github.com/o/r/pull/9"]);
+});
+
+test("the scheduler runs due schedules and queued runs once, skips overlaps and offers missed runs", async () => {
+  const f = fixture();
+  const cron = { id: "n", name: "Nightly", kind: "command", command: "npm test", folder: "/checkout", on: null, where: "space", trigger: { cron: "* * * * *" }, overlap: "skip", notify: true };
+  f.files.set(`${DIR}/automations.json`, JSON.stringify([cron, { ...cron, id: "m", name: "Manual", trigger: "manual" }, { ...cron, id: "old", name: "Old", trigger: { cron: "0 3 * * *" } }]));
+  f.files.set(`${DIR}/automation-runs.json`, JSON.stringify({ _tick: Date.now() - 3 * 86400000 }));
+  const waits = [];
+  f.state.send = async () => ok("{}");
+  const hc = globalThis[Symbol.for(symbol)];
+  hc.hc = async (argv) => {
+    f.outputs.commands.push(argv);
+    if (argv[0] === "run") return ok(JSON.stringify({ address: "t77" }));
+    if (argv[0] === "wait") { waits.push(argv); return ok(JSON.stringify(waits.length < 2 ? { ended: false } : { ended: true, exit_code: 0 })); }
+    return ok("log line\n");
+  };
+  hc.notify = (n) => f.outputs.notices.push(n);
+  const view = opened(f, { view: "scheduler" });
+  await f.flush();
+  assert.deepEqual(view.missed.sort(), ["n", "old"]);
+  assert.deepEqual(view.status.missed.sort(), ["n", "old"]);
+  view.lastTick = Date.now() - 61000;
+  view.schedulerTick(f.cx);
+  await f.flush();
+  const runs = JSON.parse(f.files.get(`${DIR}/automation-runs.json`));
+  assert.equal(f.outputs.commands.filter(a => a[0] === "run").length, 1);
+  assert.deepEqual(runs.n.map(r => [r.n, r.status, r.trigger]), [[1, "ok", "schedule"]]);
+  assert.equal(waits.length, 2);
+  assert.ok(runs.n[0].log.startsWith(`${DIR}/automation-logs/n-`));
+  assert.deepEqual(f.outputs.actions.find(([name]) => name === "terminal.keep"), ["terminal.keep", { terminal: "t77", place: "tab" }]);
+  assert.match(f.outputs.notices.at(-1).title, /Nightly: ok/);
+  // a queued run from the panel runs once; the same entry is not run twice
+  f.sharedValues.set("automations.queue", [{ key: "k1", id: "m", trigger: "manual" }]);
+  view.lastTick = Date.now();
+  waits.length = 0;
+  view.schedulerTick(f.cx); await f.flush();
+  view.schedulerTick(f.cx); await f.flush();
+  assert.equal(JSON.parse(f.files.get(`${DIR}/automation-runs.json`)).m.length, 1);
+  // a missed run is only run when chosen, and skipping drops it
+  f.sharedValues.set("automations.queue", [{ key: "k1", id: "m", trigger: "manual" }, { key: "k2", id: "old", trigger: "skip" }, { key: "k3", id: "n", trigger: "skip" }]);
+  view.schedulerTick(f.cx); await f.flush();
+  assert.deepEqual(view.missed, []);
+  // overlap: a second start while one runs is recorded as skipped
+  view.running.set("n", { n: 9, since: Date.now() });
+  view.startRun("n", "manual", f.cx);
+  await f.flush();
+  assert.equal(JSON.parse(f.files.get(`${DIR}/automation-runs.json`)).n.at(-1).status, "skipped");
+  assert.ok(f.sharedValues.get("automations.status").scheduled >= 2);
+});
+
+test("the Automations panel saves, queues and the new views draw without a bad child", async () => {
+  const f = fixture();
+  const panel = opened(f, { view: "automations" });
+  await f.flush();
+  panel.editAuto({ id: "x1", name: "Review", kind: "prompt", agent: "claude", prompt: "", command: "", repo: "", folder: "/checkout", on: null, where: "space", trigger: "manual", overlap: "skip", closeOnSuccess: false, notify: true }, f.cx);
+  panel.saveAuto(f.cx);
+  assert.match(panel.autoNote, /Write the prompt/);
+  panel.autoPrompt.set_value("Review the diff");
+  panel.autoField("cron", "", (draft, value) => { draft.trigger = value ? { cron: value } : "manual"; }).type("not a cron", f.cx);
+  panel.saveAuto(f.cx);
+  assert.match(panel.autoNote, /not valid/);
+  panel.autoField("cron", "", () => {}).type("0 9 * * 1-5", f.cx);
+  panel.saveAuto(f.cx);
+  await f.flush();
+  assert.deepEqual(JSON.parse(f.files.get(`${DIR}/automations.json`)).map(a => [a.id, a.trigger, a.prompt]), [["x1", { cron: "0 9 * * 1-5" }, "Review the diff"]]);
+  panel.queueRun("x1", "manual", f.cx);
+  assert.deepEqual(f.sharedValues.get("automations.queue").map(e => [e.id, e.trigger]), [["x1", "manual"]]);
+  const widget = new Proxy({}, { get: (target, key) => key === "when" ? (on, render) => { if (on) render(widget); return widget; }
+    : key === "children" ? (values) => { values.forEach(value => assert.ok(value === widget || typeof value === "string")); return widget; }
+    : key === "child" ? (value) => { assert.ok(value === widget || typeof value === "string", "Expected a valid Herdr child"); return widget; } : () => widget });
+  const host = globalThis[Symbol.for(symbol)];
+  for (const name of ["div", "svg", "image", "h_flex", "v_flex", "Input", "Editor"]) host[name] = () => widget;
+  const theme = new Proxy({}, { get: () => "#333333" });
+  const { drawAutomations } = await import("./automations-ui.js");
+  const { drawScheduler } = await import("./scheduler.js");
+  const { drawStart } = await import("./start.js");
+  const { drawTicket } = await import("./ticket.js");
+  f.sharedValues.set("automations.status", { at: Date.now(), scheduled: 1, running: [{ id: "x1", n: 1 }], missed: ["x1"], next: { x1: Date.now() + 1000 } });
+  panel.autoRuns = { x1: [{ n: 1, status: "failed", trigger: "manual", at: Date.now(), ms: 1500, note: "Exited with 3", log: "/x" }] };
+  for (const mode of ["list", "detail", "edit", "stale"]) {
+    panel.autoDraft = null; panel.autoSel = null;
+    if (mode === "detail") panel.autoSel = "x1";
+    if (mode === "edit") panel.editAuto(panel.autoList[0], f.cx);
+    if (mode === "stale") f.sharedValues.set("automations.status", { at: 1, scheduled: 0, running: [], missed: [], next: {} });
+    assert.equal(drawAutomations(panel, theme), widget);
+  }
+  const scheduler = opened(f, { view: "scheduler" });
+  for (const status of [{ scheduled: 2, running: [], missed: [] }, { scheduled: 2, running: [{ id: "a" }], missed: [] }, { scheduled: 2, running: [], missed: ["a"] }]) {
+    scheduler.status = status;
+    assert.equal(drawScheduler(scheduler, theme), widget);
+  }
+  scheduler.showAutomations();
+  assert.deepEqual(f.outputs.actions.at(-2), ["layout.select", { stack: "panel-body", child: "automations" }]);
+  const start = opened(f, { view: "start", start: { ticket: { key: "E-1", title: "T" }, conn: "t", repo: { folder: "/checkout", on: null, key: "K", name: "r", commonDir: "/c/.git" } } });
+  await f.flush();
+  start.startState.steps = [{ id: "worktree", label: "worktree created", ok: true }, { id: "move", label: "moved", ok: false, error: "no" }];
+  assert.equal(drawStart(start, theme), widget);
+  const ticket = opened(f, { view: "ticket" });
+  ticket.ticketItem = { selected: { key: "E-1" }, entry: { key: "E-1", title: "T", status: "Doing", url: "https://t.example/E-1", branch: "b", pr: { number: 1 } } };
+  ticket.current = { loc: { cwd: "/w", on: null, space: "s" }, data: { kind: "pr", folder: "/w", branch: "b", pr: { number: 1, state: "OPEN", url: "https://github.com/o/r/pull/1", title: "x" }, checks: [{ name: "u", status: "failed" }], comments: [] } };
+  assert.equal(drawTicket(ticket, theme), widget);
+  ticket.ticketItem = null;
+  assert.equal(drawTicket(ticket, theme), widget);
 });
