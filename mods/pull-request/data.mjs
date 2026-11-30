@@ -93,7 +93,8 @@ export function newComments(comments, previous, login) {
 
 export function nextPoll(data, delay) {
   if (delay) return delay;
-  return (data?.checks?.some(c => c.status === "running") || data?.rows?.some(row => row.running)) ? RUNNING_POLL : POLL;
+  const mergePending = data?.pr?.state === "OPEN" && data.pr.mergeStateStatus === "UNKNOWN";
+  return (mergePending || data?.checks?.some(c => c.status === "running") || data?.rows?.some(row => row.running)) ? RUNNING_POLL : POLL;
 }
 
 export function statusKey(on, folder) {
@@ -170,20 +171,30 @@ export function createReader(exec) {
       const prRepo = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/\d+\b/i.exec(pr.url ?? "");
       const owner = prRepo?.[1] ?? repo.owner.login, name = prRepo?.[2] ?? repo.name;
       const machine = on ?? null;
-      const loginPromise = logins.has(machine) ? Promise.resolve(logins.get(machine)) : gh(["api", "user", "-q", ".login"]).then(result => {
-        if (result.code !== 0) throw failed(result);
-        const login = result.stdout.trim();
-        logins.set(machine, login);
-        return login;
-      });
-      const [inline, conversation, login] = await Promise.all([
-        json(["api", "graphql", "-f", `query=${THREADS}`, "-F", `owner=${owner}`, "-F", `name=${name}`, "-F", `number=${pr.number}`]),
-        json(["pr", "view", String(pr.number), "--repo", `${owner}/${name}`, "--json", "comments"]), loginPromise,
-      ]);
-      const threads = inline.data?.repository?.pullRequest?.reviewThreads;
-      if (!threads) throw new Error("GitHub did not return review threads");
-      return { ...base, kind: "pr", pr, repo: `${owner}/${name}`, checks: checksOf(pr.statusCheckRollup), login,
-        comments: commentsOf(threads, conversation.comments), limited: threads.totalCount > threads.nodes.length };
+      const prRepository = `${owner}/${name}`;
+      const loadComments = async () => {
+        const login = logins.has(machine) ? Promise.resolve(logins.get(machine)) : gh(["api", "user", "-q", ".login"]).then(result => {
+          if (result.code !== 0) throw failed(result);
+          const name = result.stdout.trim();
+          logins.set(machine, name);
+          return name;
+        });
+        const [inline, conversation, viewer] = await Promise.allSettled([
+          json(["api", "graphql", "-f", `query=${THREADS}`, "-F", `owner=${owner}`, "-F", `name=${name}`, "-F", `number=${pr.number}`]),
+          json(["pr", "view", String(pr.number), "--repo", prRepository, "--json", "comments"]), login,
+        ]);
+        const threads = inline.value?.data?.repository?.pullRequest?.reviewThreads;
+        const hasThreads = Array.isArray(threads?.nodes);
+        const hasConversation = Array.isArray(conversation.value?.comments);
+        return {
+          comments: commentsOf(hasThreads ? threads : {}, hasConversation ? conversation.value.comments : []),
+          commentsError: !hasThreads || !hasConversation,
+          login: viewer.value,
+          limited: hasThreads && threads.totalCount > threads.nodes.length,
+          rateLimited: [inline, conversation, viewer].some(result => result.reason?.kind === "rate"),
+        };
+      };
+      return { ...base, kind: "pr", pr, repo: prRepository, checks: checksOf(pr.statusCheckRollup), loadComments };
     } catch (error) {
       const kind = error.kind ?? "error";
       if (kind === "auth") logins.delete(on ?? null);

@@ -21,7 +21,7 @@ const CHECK = { failed: ["⊗", "ansi1"], passed: ["⊙", "ansi2"], running: ["�
 const STATE = { OPEN: ["Open", "done"], CLOSED: ["Closed", "blocked"], MERGED: ["Merged", "ansi5"] };
 const MERGE = {
   BEHIND: "branch is behind the base branch", BLOCKED: "branch protection requirements are unmet",
-  DIRTY: "merge conflicts", DRAFT: "this pull request is a draft", UNKNOWN: "GitHub is calculating mergeability",
+  DIRTY: "merge conflicts", DRAFT: "this pull request is a draft",
   UNSTABLE: "requirements have not passed", HAS_HOOKS: "merge hooks are required", CLEAN: "",
 };
 
@@ -114,7 +114,7 @@ function mergeBanner(t, pr, status) {
   if (pr.reviewDecision === "CHANGES_REQUESTED") why.push("changes requested");
   if (pr.reviewDecision === "REVIEW_REQUIRED" && pr.mergeStateStatus === "BLOCKED") why.push("review required");
   if (!why.length && MERGE[pr.mergeStateStatus]) why.push(MERGE[pr.mergeStateStatus]);
-  if (!why.length) return null;
+  if (!why.length) return pr.mergeStateStatus === "UNKNOWN" ? copy("GitHub is calculating mergeability", t) : null;
   const tone = status.failed || pr.mergeStateStatus === "DIRTY" ? "blocked" : "working";
   return h_flex().gap(6).items_center().px(8).py(5).rounded(5).bg(t[tone] + "20")
     .child(copy("⊗", t, 11, tone)).child(copy(`Can’t merge: ${why.join(", ")}`, t, 11, tone));
@@ -136,11 +136,14 @@ function section(t) {
 
 function checksSection(view, t, data) {
   const failing = data.checks.filter(c => c.status === "failed");
+  const running = data.checks.filter(c => c.status === "running");
+  const finished = data.checks.filter(c => c.status !== "failed" && c.status !== "running");
   const rerun = failing.some(c => c.runId);
-  const rows = [...failing, ...data.checks.filter(c => c.status !== "failed")];
+  const rows = [...failing, ...running, ...(view.showAllChecks ? finished : [])];
+  const finishedLabel = view.showAllChecks ? "Hide finished checks" : `Show ${count(finished.length, "finished check")}`;
   return section(t).child(h_flex().justify_between().items_center().gap(6).child(label(t, "Checks"))
     .when(rerun, el => el.child(button(t, "pr-rerun", "Re-run failed", (_e, cx) => view.rerun?.(data, failing, cx), { enabled: !view.busy }))))
-    .when(!rows.length, el => el.child(copy("No checks reported", t)))
+    .when(!data.checks.length, el => el.child(copy("No checks reported", t)))
     .children(rows.map((check, i) => {
       const [icon, tone] = CHECK[check.status];
       const row = check.status === "failed" ? card(t) : v_flex().flex_none().min_w(0);
@@ -154,7 +157,11 @@ function checksSection(view, t, data) {
         .when(check.status === "failed", el => el.child(h_flex().flex_wrap().gap(5).items_center()
           .when(Boolean(check.runId || check.url), row => row.child(button(t, `pr-log-${i}`, "Log", (_e, cx) => view.openLog?.(data, check, cx))))
           .child(view.sendButton?.(t, data, `check-${i}`, { checks: [check] }))));
-    }));
+    }))
+    .when(finished.length > 0, el => el.child(button(t, "pr-finished-checks", finishedLabel, (_e, cx) => {
+      view.showAllChecks = !view.showAllChecks;
+      cx.notify();
+    })));
 }
 
 function reviewsSection(t, reviews) {
@@ -174,7 +181,9 @@ function commentsSection(view, t, data) {
   const resolved = data.comments.some(c => c.resolved);
   return section(t).child(h_flex().justify_between().items_center().gap(6).child(label(t, "Comments"))
     .when(resolved, el => el.child(button(t, "pr-comment-filter", view.resolved ? "All threads" : "Open only", (_e, cx) => { view.resolved = !view.resolved; cx.notify(); }))))
-    .when(!comments.length, el => el.child(copy("No open comments", t)))
+    .when(data.commentsLoading, el => el.child(copy("Loading comments…", t)))
+    .when(data.commentsError, el => el.child(copy("GitHub did not return all comments", t, 11, "working")))
+    .when(!comments.length && !data.commentsLoading && !data.commentsError, el => el.child(copy("No open comments", t)))
     .when(data.limited, el => el.child(copy("Showing the first 50 review threads", t, 10)))
     .children(comments.map((c, i) => card(t)
       .child(h_flex().gap(6).items_center().min_w(0)
@@ -201,6 +210,8 @@ function prBody(view, t, data) {
   const reviewDetail = [count(approvals, "approval"), requested ? `${requested} requested` : ""].filter(Boolean).join(" · ");
   const total = comments.reduce((n, c) => n + c.count, 0);
   const commentDetail = [`${total} total`, data.newComments ? `${data.newComments} new` : ""].filter(Boolean).join(" · ");
+  const commentCount = data.commentsLoading ? "Loading…" : data.commentsError ? `${open} loaded` : `${open} open`;
+  const banner = mergeBanner(t, pr, s);
   return v_flex().w_full().min_w(0)
     .child(v_flex().w_full().flex_none().min_w(0).px(12).py(9).gap(7)
       .child(copy(pr.title, t, 15, "foreground").font_semibold().whitespace_normal())
@@ -211,8 +222,8 @@ function prBody(view, t, data) {
       .child(h_flex().w_full().gap(6).items_stretch()
         .child(metric(t, "Checks", checks, checksDetail, checkTone))
         .child(metric(t, "Review", review, reviewDetail, reviewTone))
-        .child(metric(t, "Comments", `${open} open`, commentDetail, open ? "accent" : "dim")))
-      .child(mergeBanner(t, pr, s)))
+        .child(metric(t, "Comments", commentCount, data.commentsLoading || data.commentsError ? "" : commentDetail, open ? "accent" : "dim")))
+      .when(Boolean(banner), el => el.child(banner)))
     .child(checksSection(view, t, data)).child(reviewsSection(t, reviews)).child(commentsSection(view, t, data));
 }
 
@@ -248,6 +259,7 @@ export function draw(view, t, item, cached) {
   const footer = data?.kind === "pr" && pr.state === "OPEN" ? { checks: data.checks.filter(c => c.status === "failed"), comments: data.comments.filter(c => !c.resolved) } : null;
   const footerVisible = footer && (footer.checks.length || footer.comments.length);
   const body = data?.kind === "pr" ? prBody(view, t, data) : data?.kind === "empty" ? emptyBody(view, t, data) : data?.kind === "default" ? defaultBody(view, t, data) : null;
+  const content = body ?? (!issue ? copy("Loading pull request…", t, 12).p(12) : null);
   return v_flex().id("pull-request").size_full().min_h(0).min_w(0).rounded(9).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground)
     .child(h_flex().h(38).flex_none().px(12).gap(6).items_center().border_b(1).border_color(t.border)
       .child(copy("Pull request", t, 13, "foreground").font_semibold())
@@ -262,7 +274,7 @@ export function draw(view, t, item, cached) {
     .when(Boolean(view.actionNote), el => el.child(copy(view.actionNote, t, 11, "working").px(12).py(5).flex_none()))
     .child(div().flex_1().min_h(0).min_w(0).relative().child(v_flex().id("pr-scroll").absolute().inset_0().overflow_y_scroll()
       .when(Boolean(stale), el => el.opacity(0.55))
-      .child(body ?? (!issue ? copy("Loading pull request…", t, 12).p(12) : null))))
+      .when(Boolean(content), el => el.child(content))))
     .when(Boolean(view.menu && view.menu.id !== "create"), el => el.child(view.picker?.(t, data)))
     .when(Boolean(footerVisible), el => el.child(v_flex().flex_none().p(9).gap(5).border_t(1).border_color(t.border)
       .child(view.sendButton?.(t, data, "all", footer, { primary: true, full: true }))

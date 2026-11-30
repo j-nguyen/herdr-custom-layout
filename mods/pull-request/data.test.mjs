@@ -11,7 +11,9 @@ const pr = { number: 14, url: "https://github.com/base/project/pull/14", statusC
   { name: "build", status: "IN_PROGRESS" }, { context: "lint", state: "SUCCESS" }, { context: "outside CI", state: "ERROR", targetUrl: "https://ci.example/test" },
 ] };
 
-function fixture({ remote = "git@github.com:fork/project.git", branch = "feature", prResult = json(pr), auth = success(), threads = { nodes: [] } } = {}) {
+function fixture({ remote = "git@github.com:fork/project.git", branch = "feature", prResult = json(pr), auth = success(), threads = { nodes: [] },
+  threadsResult = json({ data: { repository: { pullRequest: { reviewThreads: threads } } } }),
+  conversation = json({ comments: [] }) } = {}) {
   const calls = [];
   const read = createReader(async (cmd, args, options) => {
     calls.push([cmd, args, { ...options }]);
@@ -27,9 +29,9 @@ function fixture({ remote = "git@github.com:fork/project.git", branch = "feature
     if (args[0] === "repo") return json({ owner: { login: "fork" }, name: "project", defaultBranchRef: { name: "main" } });
     if (args[0] === "auth") return auth;
     if (args[1] === "user") return success("me\n");
-    if (args[1] === "graphql") return json({ data: { repository: { pullRequest: { reviewThreads: threads } } } });
+    if (args[1] === "graphql") return threadsResult;
     if (args[1] === "list") return json([pr]);
-    if (args.at(-1) === "comments") return json({ comments: [] });
+    if (args.at(-1) === "comments") return conversation;
     return prResult;
   });
   return { read, calls };
@@ -38,19 +40,36 @@ function fixture({ remote = "git@github.com:fork/project.git", branch = "feature
 test("reads selected machine and worktree, caches repo and login, and uses the PR's base repo for fork threads", async () => {
   const { read, calls } = fixture({ threads: { nodes: [], totalCount: 51 } });
   const out = await read(loc);
-  await read(loc);
+  const details = await out.loadComments();
+  await (await read(loc)).loadComments();
   assert.equal(out.kind, "pr");
-  assert.equal(out.limited, true);
+  assert.equal(details.limited, true);
   assert.deepEqual(summary(out.pr, out.checks), { number: 14, state: undefined, reviewDecision: undefined, failed: 2, running: 1, passed: 1, total: 4 });
   assert.equal(out.checks[0].runId, "123");
   assert.equal(out.checks[0].jobId, "456");
   assert.equal(out.checks[3].runId, undefined);
   assert.equal(nextPoll(out), 15000);
+  assert.equal(nextPoll({ pr: { state: "OPEN", mergeStateStatus: "UNKNOWN" } }), 15000);
+  assert.equal(nextPoll({ pr: { state: "MERGED", mergeStateStatus: "UNKNOWN" } }), 60000);
   assert.equal(nextPoll({ checks: checksOf([{ state: "SUCCESS" }]) }), 60000);
   assert.equal(calls.filter(([, args]) => args[0] === "repo").length, 1);
   assert.equal(calls.filter(([, args]) => args[1] === "user").length, 1);
   assert.ok(calls.filter(([cmd]) => cmd === "gh").every(([, , opts]) => opts.on === "box" && opts.cwd === "/work/linked"));
   assert.ok(calls.find(([, args]) => args.includes("owner=base")));
+});
+
+test("returns the PR before comment requests and keeps available comments if inline threads fail", async () => {
+  const { read, calls } = fixture({
+    threadsResult: failure("API rate limit exceeded"),
+    conversation: json({ comments: [{ id: "available", body: "A conversation comment" }] }),
+  });
+  const out = await read(loc);
+  assert.equal(out.pr.number, 14);
+  assert.ok(calls.every(([, argv]) => !argv.includes("graphql") && !argv.includes("comments")));
+  const details = await out.loadComments();
+  assert.equal(details.commentsError, true);
+  assert.equal(details.rateLimited, true);
+  assert.deepEqual(details.comments.map(comment => comment.id), ["available"]);
 });
 
 test("distinguishes missing PR, default branch, logged out, rate limit and non-GitHub remote", async () => {

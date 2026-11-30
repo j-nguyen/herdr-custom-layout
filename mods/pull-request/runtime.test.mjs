@@ -17,6 +17,7 @@ const hooks = registerHooks({
   },
 });
 const { default: PullRequest, location } = await import("./main.js");
+const { draw } = await import("./ui.js");
 hooks.deregister();
 after(() => { delete globalThis[Symbol.for(symbol)]; delete globalThis.localStorage; });
 
@@ -114,6 +115,63 @@ test("a late response from another pane does not publish focused PR data", async
   await f.flush();
   assert.deepEqual(f.outputs.shared, []);
   assert.equal(f.view.seen.size, 0);
+});
+
+test("shows the PR and checks while comments are still loading", async () => {
+  const f = fixture();
+  const { data } = pullRequest(f);
+  let finishComments;
+  f.view.read = async () => ({ ...data, loadComments: () => new Promise(resolve => { finishComments = resolve; }) });
+  f.view.sync(f.cx);
+  await Promise.resolve();
+  assert.equal(f.view.current.data.pr.number, 14);
+  assert.equal(f.view.current.data.commentsLoading, true);
+  assert.equal(f.view.current.data.checks[0].status, "failed");
+  finishComments({ comments: [], commentsError: true });
+  await f.flush();
+  assert.equal(f.view.current.data.pr.number, 14);
+  assert.equal(f.view.current.data.commentsError, true);
+  assert.equal(f.view.current.loading, false);
+});
+
+test("shows the rate limit in an uncached worktree during cooldown", async () => {
+  const f = fixture();
+  f.view.rate.set(f.space.machine, { until: Date.now() + 300000 });
+  f.view.sync(f.cx);
+  assert.equal(f.view.current.error.kind, "rate");
+  assert.equal(f.view.current.loading, false);
+  assert.deepEqual(f.outputs.calls, []);
+});
+
+test("renders clean, merged and rate-limited pull requests without empty children", () => {
+  const { view } = fixture();
+  const rendered = [];
+  const widget = new Proxy({
+    child(value) {
+      assert.ok(value === widget || typeof value === "string", "Expected a valid Herdr child");
+      if (typeof value === "string") rendered.push(value);
+      return widget;
+    },
+    children(values) {
+      values.forEach(value => widget.child(value));
+      return widget;
+    },
+    when(condition, render) {
+      if (condition) render(widget);
+      return widget;
+    },
+  }, { get: (target, key) => target[key] ?? (() => widget) });
+  for (const name of ["div", "svg", "image", "h_flex", "v_flex"]) globalThis[Symbol.for(symbol)][name] = () => widget;
+  const theme = new Proxy({}, { get: () => "#333333" });
+  const pr = { number: 14, title: "A pull request", mergeStateStatus: "CLEAN" };
+  const data = { kind: "pr", comments: [], checks: [{ name: "Passing unit tests", status: "passed" }] };
+  draw(view, theme, { data: { ...data, pr: { ...pr, state: "OPEN" } } });
+  assert.ok(rendered.includes(pr.title));
+  assert.ok(rendered.includes("Show 1 finished check"));
+  assert.ok(!rendered.includes("Passing unit tests"));
+  draw(view, theme, { data: { ...data, pr: { ...pr, state: "MERGED" } } });
+  draw(view, theme, { error: { kind: "rate" } });
+  assert.ok(rendered.some(text => text.includes("rate limited")));
 });
 
 for (const status of ["idle", "working"]) {

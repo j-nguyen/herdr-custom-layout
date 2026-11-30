@@ -72,32 +72,50 @@ export default class PullRequest extends View {
       this.menu = null;
       this.actionNote = null;
       this.resolved = false;
+      this.showAllChecks = false;
       item.baseline = this.seen.get(item.identity);
       if (item.data?.kind === "pr") item.data.newComments = newComments(item.data.comments, item.baseline, item.data.login);
     }
     const rate = this.rate.get(loc.on);
-    if (item.loading || Date.now() < (rate?.until ?? 0) || (!force && Date.now() < item.due)) return;
+    const now = Date.now();
+    if (item.loading) return;
+    if (now < (rate?.until ?? 0)) {
+      if (!item.data) item.error = { kind: "rate" };
+      return;
+    }
+    if (!force && now < item.due) return;
     item.loading = true;
+    if (!item.data) item.error = null;
     cx.spawn(async (cx) => {
       try {
-        let value = await this.read(loc);
+        const { loadComments, ...value } = await this.read(loc);
         // A fetch from a previous pane can be cached, but it can't update the shown pane’s badge or read marker.
         const active = () => shown() && key === JSON.stringify(location());
         if (value.kind === "pr") {
           const identity = JSON.stringify([loc.on, value.repo, value.pr.number]);
           if (item.identity !== identity) {
+            if (active()) this.showAllChecks = false;
             item.identity = identity;
             item.baseline = this.seen.get(identity);
             item.failed.clear();
             item.logs.clear();
           }
-          const snapshot = commentSnapshot(value.comments);
-          item.baseline ??= snapshot;
-          value.newComments = newComments(value.comments, item.baseline, value.login);
-          if (active()) {
-            this.seen.delete(identity);
-            this.seen.set(identity, snapshot);
-            localStorage.setItem("pr.seen", JSON.stringify([...this.seen].slice(-100)));
+          if (loadComments) {
+            const previous = item.data?.pr?.number === value.pr.number && item.data.repo === value.repo ? item.data : null;
+            item.data = { ...previous, ...value, comments: previous?.comments ?? [], commentsLoading: !previous };
+            item.error = null;
+            cx.notify();
+            Object.assign(value, await loadComments());
+          }
+          if (!value.commentsError) {
+            const snapshot = commentSnapshot(value.comments);
+            item.baseline ??= snapshot;
+            value.newComments = newComments(value.comments, item.baseline, value.login);
+            if (active()) {
+              this.seen.delete(identity);
+              this.seen.set(identity, snapshot);
+              localStorage.setItem("pr.seen", JSON.stringify([...this.seen].slice(-100)));
+            }
           }
         }
         if (!["rate", "error"].includes(value.kind)) {
@@ -107,11 +125,12 @@ export default class PullRequest extends View {
             key: statusKey(loc.on, value.folder), folder: value.folder, on: loc.on, branch: value.branch, updatedAt: Date.now(),
           });
         }
-        if (value.kind === "pr" && active()) {
-          const kind = await this.logs(item, value, cx);
-          if (kind) value = { kind };
-        }
         this.finish(item, value);
+        if (value.kind === "pr" && !value.rateLimited && active()) {
+          cx.notify();
+          const kind = await this.logs(item, value, cx);
+          if (kind === "rate") this.finish(item, { ...value, rateLimited: true });
+        }
       } catch (error) {
         this.finish(item, { kind: "error", message: String(error.message ?? error) });
       } finally {
@@ -123,7 +142,7 @@ export default class PullRequest extends View {
 
   finish(item, value) {
     const now = Date.now(), on = item.loc.on;
-    if (value.kind === "rate") {
+    if (value.kind === "rate" || value.rateLimited) {
       const delay = backoff(this.rate.get(on)?.delay);
       this.rate.set(on, { delay, until: now + delay });
       item.due = now + nextPoll(item.data, delay);

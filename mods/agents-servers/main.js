@@ -7,7 +7,7 @@ import { agents, terminals, panes, focused, spaces, run, theme, shared, setShare
 import { Servers, serverCount, serverItems, serverKind, processLabel } from "./servers.js";
 import { AutoTitle, AUTOTITLE_KEY, autotitleOn } from "./autotitle.js";
 import { SpaceGit, badge, gitTail } from "./spaces.js";
-import { buildTree, filterTree, agentOrder, summary, showsServers } from "./tree.js";
+import { activeWorktreeFirst, buildTree, filterTree, agentOrder, summary, showsServers } from "./tree.js";
 import { Jump } from "./jump.js";
 import { slot, treeRow, branch, carry, tile, agentTile, pullRequestPill } from "./ui.js";
 import { commandSpace, createBackgroundReader, noticeFor, PullRequestPoll, statusFor } from "./pr.mjs";
@@ -679,9 +679,10 @@ export default class Agents extends View {
       if (single(node)) {
         groups(node.worktrees[0], [], push);
       } else if (node.worktrees) {
-        node.worktrees.forEach((wt, wi) => {
-          push(worktreeRow(wt, branch([], wi, node.worktrees.length)), wt.w.active);
-          groups(wt, carry([], wi, node.worktrees.length), push);
+        const worktrees = activeWorktreeFirst(node.worktrees);
+        worktrees.forEach((wt, wi) => {
+          push(worktreeRow(wt, branch([], wi, worktrees.length)), wt.w.active);
+          groups(wt, carry([], wi, worktrees.length), push);
         });
       } else {
         groups(node, [], push);
