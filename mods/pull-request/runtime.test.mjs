@@ -8,20 +8,28 @@ const hooks = registerHooks({
     const modules = {
       herdr: "agents appHome checking closeOverlay exec focused hc home knownAgents layout notify openOverlay panes pickFolder props readTextFile run setShared settings shared spaces terminals theme window writeTextFile",
       "gpui-kit": "View div image svg",
-      "gpui-base": "Editor EditorState Input InputState h_flex TextView v_flex",
+      "gpui-base": "Editor EditorState Input InputState TextareaState h_flex TextView v_flex",
     };
     if (!modules[specifier]) return next(specifier, context);
     const host = `globalThis[Symbol.for(${JSON.stringify(symbol)})]`;
     const source = modules[specifier].split(" ").map(name => {
       if (name === "View") return "export class View {}";
       if (name === "TextView") return `export const TextView = { markdown: (...args) => ${host}.markdown(...args) };`;
-      if (["Editor", "EditorState", "Input", "InputState"].includes(name)) return `export const ${name} = { new: (...args) => ${host}.${name}(...args) };`;
+      if (["Editor", "EditorState", "Input", "InputState", "TextareaState"].includes(name)) return `export const ${name} = { new: (...args) => ${host}.${name}(...args) };`;
       return `export const ${name} = (...args) => ${host}.${name}(...args);`;
     }).join("\n");
     return { url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true };
   },
 });
 const { default: PullRequest, location } = await import("./main.js");
+// Herdr's rule: text-box and editor state cannot be created while render() runs. The mocked creators below throw then.
+let rendering = false;
+const realRender = PullRequest.prototype.render;
+PullRequest.prototype.render = function render(cx) {
+  rendering = true;
+  try { return realRender.call(this, cx); } finally { rendering = false; }
+};
+const noRender = (name) => { if (rendering) throw new Error(`${name}.new(...) cannot run during render; create state in init() or in an event handler and keep it on the view`); };
 const { draw } = await import("./ui.js");
 const { mergeAction } = await import("./actions.mjs");
 const { checksOf } = await import("./data.mjs");
@@ -56,9 +64,10 @@ function fixture({ on = "machine.box" } = {}) {
     layout: () => ({ id: "panel", children: [{ id: "panel-body", active: state.active }] }),
     notify: (n) => outputs.notices.push(n), panes: () => [shell, worker], openOverlay: spec => outputs.overlays.push(spec),
     props: () => state.props,
-    EditorState: options => ({ options, text: options.value, value() { return this.text; }, set_value(text) { this.text = text; }, release() {} }),
+    TextareaState: () => { noRender("TextareaState"); return {}; },
+    EditorState: options => (noRender("EditorState"), { options, text: options.value, value() { return this.text; }, set_value(text) { this.text = text; }, release() {} }),
     closeOverlay: id => outputs.closed.push(id),
-    InputState: options => { const listeners = []; return { options, text: options.value ?? "", listeners, value() { return this.text; }, set_value(text) { this.text = text; },
+    InputState: options => { noRender("InputState"); const listeners = []; return { options, text: options.value ?? "", listeners, value() { return this.text; }, set_value(text) { this.text = text; },
       on(event, handler) { listeners.push([event, handler]); return true; }, type(text, cx) { this.text = text; for (const [, handler] of listeners) handler({}, cx); }, release() {} }; },
     home: () => "/home/u", settings: () => ({}), knownAgents: async () => state.harnessList,
     appHome: () => "/app", readTextFile: async path => files.get(path) ?? null,
@@ -635,6 +644,119 @@ function opened(f, props) {
   return view;
 }
 
+test("nothing creates text-box state while drawing: settings, the automation editor, Start, the link picker and the ticket form", async () => {
+  const f = fixture();
+  const widget = new Proxy({}, { get: (target, key) => key === "when" ? (on, render) => { if (on) render(widget); return widget; }
+    : key === "children" ? (values) => { values.forEach(value => assert.ok(value === widget || typeof value === "string")); return widget; }
+    : key === "child" ? (value) => { assert.ok(value === widget || typeof value === "string", "Expected a valid Herdr child"); return widget; } : () => widget });
+  const host = globalThis[Symbol.for(symbol)];
+  const inputs = [];
+  for (const name of ["div", "svg", "image", "h_flex", "v_flex", "Editor"]) host[name] = () => widget;
+  host.Input = (state) => { inputs.push(state); return widget; };
+  host.theme = () => new Proxy({}, { get: () => "#333333" });
+  // the mocked creators really do throw during render (the harness enforces Herdr's rule)
+  const probe = opened(f, { view: "settings" });
+  probe.render = PullRequest.prototype.render;
+  probe.paint = () => { host.InputState({}); };
+  assert.throws(() => probe.render(f.cx), /cannot run during render/);
+
+  const view = opened(f, { view: "settings", section: "connections" });
+  await f.flush();
+  const key = JSON.stringify(["machine.box", "/checkout"]);
+  view.config = { ...view.config, connections: [{ id: "gh", kind: "github", role: "both", name: "GH" }, { id: "gl", kind: "gitlab", role: "both", name: "GL", host: "git.corp.example" },
+    { id: "l", kind: "local", role: "tracker", name: "L", folder: "/t" }, { id: "c", kind: "command", role: "tracker", name: "C", command: "/opt/t", canCreate: true }],
+  repos: { [key]: { tickets: ["c", "l"], scope: { c: "team" }, host: null } }, statusMap: { c: { todo: "Open", writeBack: true } } };
+  view.repoNow = { key, folder: "/checkout", hash: "0".repeat(16), detect: { host: "github", hostname: "github.com", trackers: ["gh"] } };
+  // a box that does not exist yet is skipped, and noted, not created during the draw
+  for (const section of ["connections", "repos", "status", "branch", "prompts"]) {
+    view.section = section;
+    view.releaseFields();
+    view.fieldsDirty = false;
+    assert.equal(view.render(f.cx), widget, section);
+    assert.equal(view.fieldsDirty, true, section);
+  }
+  // opening a section, or an edit that adds a connection, makes the boxes first; the draw then shows them
+  for (const section of ["connections", "repos", "status", "branch", "prompts"]) {
+    inputs.length = 0;
+    view.openSection(section, f.cx);
+    assert.equal(view.render(f.cx), widget, section);
+    assert.ok(inputs.length > 0, `${section} draws its text boxes`);
+    assert.equal(view.fieldsDirty, false);
+  }
+  view.section = "connections";
+  view.edit(f.cx, data => ({ ...data, connections: [...data.connections, { id: "gl2", kind: "gitlab", role: "both", name: "More" }] }));
+  inputs.length = 0;
+  view.render(f.cx);
+  assert.ok(view.fields.has("gl2.name"), "a new connection's boxes exist before the next draw");
+  // the timer makes any that are still missing, outside of drawing
+  view.releaseFields();
+  view.render(f.cx);
+  assert.equal(view.fieldsDirty, true);
+  f.ticks.at(-1)(f.cx);
+  assert.equal(view.fieldsDirty, false);
+  assert.ok(view.fields.size > 0);
+
+  const panel = opened(f, { view: "automations" });
+  await f.flush();
+  panel.editAuto({ id: "x1", name: "Review", kind: "prompt", agent: "claude", prompt: "p", command: "", repo: "", folder: "/checkout", on: null, where: "space", trigger: "manual", overlap: "skip", closeOnSuccess: false, notify: true }, f.cx);
+  assert.equal(panel.render(f.cx), widget);
+  panel.autoDraft.kind = "command";
+  panel.render(f.cx);
+  panel.materialize();
+  inputs.length = 0;
+  panel.render(f.cx);
+  assert.ok(inputs.length >= 4 && panel.autoFields.has("command"));
+
+  const start = opened(f, { view: "start", start: { ticket: { key: "E-1", title: "T", body: "b" }, conn: "t", repo: { folder: "/checkout", on: null, key: "K", name: "r", commonDir: "/c/.git" } } });
+  await f.flush();
+  assert.equal(start.render(f.cx), widget);
+
+  const board = opened(f, { view: "board" });
+  const entry = { conn: "c", ticket: { key: "ENG-1", title: "One", status: "Todo" }, branch: null, pr: null, column: "todo" };
+  board.board = { kind: "ok", canCreate: true, trackers: [{ id: "c" }], errors: [], columns: { todo: [entry], progress: [], review: [], done: [], untracked: [{ branch: "x", pr: null }] } };
+  assert.equal(board.render(f.cx), widget);
+  board.toggleCreate(f.cx);
+  board.startLink("x", f.cx);
+  inputs.length = 0;
+  assert.equal(board.render(f.cx), widget);
+  assert.equal(inputs.length, 2, "the new-ticket box and the link search box");
+  board.creating = false;
+  board.linking = null;
+  assert.equal(board.render(f.cx), widget);
+});
+
+test("the board's first load uses the saved trackers, not the defaults", async () => {
+  const f = fixture();
+  const key = JSON.stringify(["machine.box", "/checkout/.git"]);
+  const calls = withTracker(f, { repos: { [key]: { tickets: ["t"], scope: {}, host: null } } });
+  f.state.git = async argv => argv[0] === "rev-parse" ? ok("/checkout\n/checkout/.git\n") : argv[0] === "remote" ? ok("origin\tgit@github.com:o/r.git (fetch)\n") : ok("main\n");
+  f.state.gh = async () => ok("[]");
+  const board = opened(f, { view: "board" });
+  // the saved file has not been read yet: the load that init started has to wait for it
+  assert.deepEqual(board.config.connections, []);
+  await f.flush();
+  assert.deepEqual(board.board.trackers.map(c => c.id), ["t"]);
+  assert.deepEqual(board.board.columns.todo.map(e => e.ticket.key), ["ENG-1", "ENG-2"]);
+  assert.equal(calls.filter(argv => argv[0] === "list").length, 1, "one load, with the saved tracker");
+});
+
+test("the automation editor says a command's tab closes when it ends", async () => {
+  const f = fixture();
+  const rendered = [];
+  const widget = new Proxy({}, { get: (target, key) => key === "when" ? (on, render) => { if (on) render(widget); return widget; }
+    : key === "child" ? (value) => { if (typeof value === "string") rendered.push(value); return widget; } : key === "children" ? () => widget : () => widget });
+  const host = globalThis[Symbol.for(symbol)];
+  for (const name of ["div", "svg", "image", "h_flex", "v_flex", "Input", "Editor"]) host[name] = () => widget;
+  host.theme = () => new Proxy({}, { get: () => "#333" });
+  const panel = opened(f, { view: "automations" });
+  await f.flush();
+  panel.editAuto({ id: "x", name: "N", kind: "command", command: "ls", prompt: "", repo: "", folder: "/checkout", on: null, where: "space", trigger: "manual", overlap: "skip", closeOnSuccess: false, notify: true }, f.cx);
+  panel.render(f.cx);
+  assert.ok(rendered.some(text => /closes when the command ends/.test(text)));
+  assert.ok(rendered.some(text => /Clear the finished run after success/.test(text)));
+  assert.ok(!rendered.some(text => /Close the tab after success/.test(text)));
+});
+
 test("the Integrations and Tickets tabs draw every section without a bad child", async () => {
   const f = fixture();
   const widget = new Proxy({}, { get: (target, key) => key === "when" ? (on, render) => { if (on) render(widget); return widget; }
@@ -1054,6 +1176,7 @@ test("the scheduler runs due schedules and queued runs once, skips overlaps and 
     return ok("log line\n");
   };
   hc.notify = (n) => f.outputs.notices.push(n);
+  f.state.terminalList = [{ address: "t77" }];
   const view = opened(f, { view: "scheduler" });
   await f.flush();
   assert.deepEqual(view.missed.sort(), ["n", "old"]);

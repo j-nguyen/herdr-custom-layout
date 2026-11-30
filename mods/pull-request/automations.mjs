@@ -5,7 +5,10 @@ import { createWorktree } from "./start.mjs";
 
 export const HISTORY = 50;
 export const LOG_LINES = 200;
-export const WAIT_SECONDS = 60;
+// Herdr stops any `hc` call that takes more than 30 s, so each wait asks for much less and is repeated.
+export const WAIT_SECONDS = 20;
+const KEEP_POLL = 250;
+const KEEP_POLLS = 20;
 export const TICK = 30000;
 const WAIT_ERRORS = 5;
 const WAIT_PAUSE = 5000;
@@ -176,17 +179,32 @@ function parseWorktrees(output) {
  * One command run: a terminal in a tab (`hc run --bg` + `terminal.keep`), then `hc wait --json` looped past
  * each timeout until the terminal ends (a run is not cut off at the 180 s default).
  */
-export async function runCommand({ automation, folder, n, hc, run, sleep, now = Date.now, maxMs = DAY }) {
+export async function runCommand({ automation, folder, n, hc, run, sleep, known, now = Date.now, maxMs = DAY }) {
   const started = now();
   const name = `${slug(automation.name).slice(0, 24)}-${n}`.replace(/^-/, "r");
   const args = ["run", "--bg", "--no-parent", "--json", "--name", name, "--cwd", folder, ...automation.on ? ["--on", automation.on] : [], "--", "sh", "-c", automation.command];
   const launched = await hc(args);
   if (launched.code !== 0) throw new Error((launched.stderr || launched.stdout || "could not start").trim().slice(0, 200));
   const terminal = JSON.parse(launched.stdout).address;
-  run("terminal.keep", { terminal, place: "tab" });
+  // From here on the terminal exists, so whatever goes wrong is reported with it and never looks like a failed start.
+  try { return await follow(); } catch (error) {
+    return { terminal, status: "lost", ms: now() - started, note: String(error?.message ?? error).slice(0, 200) };
+  }
+
+  async function follow() {
+    // The window learns of a new terminal a moment after `hc run` returns; keeping it before that fails silently.
+    for (let i = 0; known && i < KEEP_POLLS && !known(terminal); i++) await sleep(KEEP_POLL);
+    run("terminal.keep", { terminal, place: "tab" });
+    return watch();
+  }
+
+  async function watch() {
   let errors = 0;
   for (;;) {
-    const waited = await hc(["wait", "--json", "--timeout", String(WAIT_SECONDS), terminal]);
+    // The host kills an `hc` call after 30 s and rejects it; that is an error to wait out like any other.
+    let waited;
+    try { waited = await hc(["wait", "--json", "--timeout", String(WAIT_SECONDS), terminal]); }
+    catch (error) { waited = { code: 1, stdout: "", stderr: String(error?.message ?? error) }; }
     let info;
     try { info = JSON.parse(waited.stdout); } catch { info = null; }
     if (info?.error?.kind === "not_found") return { terminal, status: "lost", ms: now() - started, note: "The terminal went away" };
@@ -205,6 +223,7 @@ export async function runCommand({ automation, folder, n, hc, run, sleep, now = 
     }
     if (now() - started > maxMs) return { terminal, status: "timeout", ms: now() - started, note: "Still running after 24 hours" };
     if (!info) await sleep(1000);
+  }
   }
 }
 

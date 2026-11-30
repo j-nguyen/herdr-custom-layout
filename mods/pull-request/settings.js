@@ -7,8 +7,11 @@ import { TEMPLATE_IDS } from "./prompts.mjs";
 
 export const SECTIONS = [["connections", "Connections"], ["repos", "Repos"], ["status", "Status mapping"], ["branch", "Branch & PR"], ["prompts", "Prompts"]];
 
-const field = (t, view, id, value, apply, placeholder) => div().flex_1().min_w(0).px(6).py(2).rounded(5).border_1().border_color(t.border).bg(t.background)
-  .child(Input.new(view.field(id, value ?? "", apply, placeholder)));
+// A text box is made outside drawing (see PullRequest.materialize); until it exists the frame is empty.
+const field = (t, view, id, value, apply, placeholder) => {
+  const state = view.field(id, value ?? "", apply, placeholder);
+  return div().flex_1().min_w(0).px(6).py(2).rounded(5).border_1().border_color(t.border).bg(t.background).h(24).child(state ? Input.new(state) : div());
+};
 const row = (t, name, control) => h_flex().gap(8).items_center().min_w(0).child(copy(name, t, 11).w(120).flex_none()).child(control);
 const toggle = (t, id, text, on, action) => button(t, id, `${on ? "☑" : "☐"} ${text}`, action);
 const hint = (t, text) => copy(text, t, 10, "dim").whitespace_normal();

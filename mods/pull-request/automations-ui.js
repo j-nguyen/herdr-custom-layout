@@ -4,8 +4,10 @@ import { Editor, Input, h_flex, v_flex } from "gpui-base";
 import { button, card, copy, label, pill, relativeTime } from "./ui.js";
 
 const RUN_TONE = { ok: "done", sent: "done", started: "done", failed: "blocked", lost: "blocked", timeout: "blocked", skipped: "muted" };
-const field = (t, view, id, value, apply, placeholder) => div().flex_1().min_w(0).px(6).py(2).rounded(5).border_1().border_color(t.border).bg(t.background)
-  .child(Input.new(view.autoField(id, value, apply, placeholder)));
+const field = (t, view, id, value, apply, placeholder) => {
+  const state = view.autoField(id, value, apply, placeholder);
+  return div().flex_1().min_w(0).px(6).py(2).rounded(5).border_1().border_color(t.border).bg(t.background).h(24).child(state ? Input.new(state) : div());
+};
 const row = (t, name, control) => h_flex().gap(8).items_center().min_w(0).child(copy(name, t, 11).w(86).flex_none()).child(control);
 const toggle = (t, id, text, on, action) => button(t, id, `${on ? "☑" : "☐"} ${text}`, action);
 const when = (automation) => automation.trigger?.cron ? `cron ${automation.trigger.cron}` : "manual";
@@ -55,7 +57,7 @@ function detail(view, t, automation) {
 
 function editor(view, t) {
   const d = view.autoDraft;
-  const set = (patch) => (_e, cx) => { Object.assign(d, patch); cx.notify(); };
+  const set = (patch) => (_e, cx) => { Object.assign(d, patch); view.materialize(); cx.notify(); };
   return v_flex().gap(8)
     .child(copy(view.autoList.some(item => item.id === d.id) ? "Edit automation" : "New automation", t, 13, "foreground").font_semibold())
     .child(row(t, "Name", field(t, view, "name", d.name, (draft, value) => { draft.name = value; })))
@@ -67,9 +69,10 @@ function editor(view, t) {
     .when(d.kind === "command", el => el.child(row(t, "Command", field(t, view, "command", d.command, (draft, value) => { draft.command = value; }, "npm test"))))
     .child(row(t, "Where", field(t, view, "where", d.where, (draft, value) => { draft.where = value; }, "space, worktree:<branch> or new-worktree:<base>")))
     .child(row(t, "Schedule", field(t, view, "cron", d.trigger?.cron ?? "", (draft, value) => { draft.trigger = value.trim() ? { cron: value.trim() } : "manual"; }, "empty = by hand; e.g. 0 9 * * 1-5")))
+    .when(d.kind === "command", el => el.child(copy("A command runs in a tab that closes when the command ends. Its output is kept: open it with View log in the run history.", t, 10, "dim").whitespace_normal()))
     .child(h_flex().gap(6).flex_wrap()
       .child(toggle(t, "auto-overlap", d.overlap === "queue" ? "Queue a run that overlaps" : "Skip a run that overlaps", d.overlap === "queue", set({ overlap: d.overlap === "queue" ? "skip" : "queue" })))
-      .child(toggle(t, "auto-close", "Close the tab after success", d.closeOnSuccess, set({ closeOnSuccess: !d.closeOnSuccess })))
+      .child(toggle(t, "auto-close", "Clear the finished run after success", d.closeOnSuccess, set({ closeOnSuccess: !d.closeOnSuccess })))
       .child(toggle(t, "auto-notify", "Notify when done", d.notify, set({ notify: !d.notify }))))
     .child(h_flex().gap(6)
       .child(button(t, "auto-save", "Save", (_e, cx) => view.saveAuto(cx), { primary: true }))

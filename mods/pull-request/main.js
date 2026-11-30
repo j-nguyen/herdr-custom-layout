@@ -124,6 +124,7 @@ export default class PullRequest extends View {
     this.configReady = new Promise(done => {
       cx.spawn(async cx => {
         try { this.config = await this.integrations.load(); } catch { /* No file, or unreadable: today's behaviour. */ }
+        this.materialize();
         done();
         cx.notify();
       });
@@ -140,6 +141,7 @@ export default class PullRequest extends View {
       try {
         this.config = await this.integrations.load();
         this.releaseFields?.();
+        this.materialize();
       } catch { /* Keep what we have. */ }
       cx.notify();
     });
@@ -160,18 +162,24 @@ export default class PullRequest extends View {
     this.promptEdit = { id, scope: "all", editor: null, source: "", note: null, agentKey: "", agentPrefix: "" };
     this.loadRepoNow(cx);
     this.selectTemplate(id, "all", cx);
-    if (!checking()) cx.timer.every(1000, cx => this.checkConfig(cx));
+    if (!checking()) cx.timer.every(1000, cx => {
+      this.checkConfig(cx);
+      if (this.fieldsDirty) { this.materialize(); cx.notify(); }
+    });
   }
 
   releaseFields() {
     for (const state of this.fields?.values() ?? []) state.release?.();
     this.fields?.clear();
+    this.fieldsDirty = true;
   }
 
   // A text box keeps its own state. `apply(data, text)` returns the new settings (or `data` itself for no change).
+  // While drawing it only hands out a box that exists; a missing one is made soon after by `materialize()`.
   field(id, value, apply, placeholder) {
     let state = this.fields.get(id);
     if (!state) {
+      if (this.rendering) { this.fieldsDirty = true; return null; }
       state = InputState.new({ placeholder, value: String(value ?? "") });
       this.fields.set(id, state);
       state.on("change", (_event, cx) => {
@@ -193,6 +201,7 @@ export default class PullRequest extends View {
     this.settingsNote = "Saving…";
     this.saveTimer?.cancel?.();
     this.saveTimer = cx.timer.after(300, cx => this.flush(cx));
+    this.materialize();
     cx.notify();
   }
 
@@ -209,6 +218,7 @@ export default class PullRequest extends View {
 
   openSection(id, cx) {
     this.section = id;
+    this.materialize();
     cx.notify();
   }
 
@@ -223,6 +233,7 @@ export default class PullRequest extends View {
         const key = repoKeyOf(loc.on, common);
         this.repoNow = { key, folder, on: loc.on, hash: repoHash(key), detect: detectRepo(remotes.stdout, this.config.connections, this.config.repos[key]) };
       } catch (error) { this.repoNote = String(error.message ?? error); }
+      this.materialize();
       cx.notify();
     });
   }
@@ -337,6 +348,7 @@ export default class PullRequest extends View {
     this.refreshSeen = shared("tickets.refresh") ?? 0;
     cx.timer.every(1000, cx => {
       this.checkConfig(cx);
+      if (this.fieldsDirty) { this.materialize(); cx.notify(); }
       const refresh = shared("tickets.refresh") ?? 0;
       if (refresh !== this.refreshSeen) { this.refreshSeen = refresh; this.boardDue = 0; }
       // Only while the Tickets tab is the one showing. A load that fell due meanwhile happens when it is shown again.
@@ -356,6 +368,7 @@ export default class PullRequest extends View {
     this.boardLoading = true;
     cx.spawn(async cx => {
       try {
+        await this.configReady; // The first load must see the saved trackers, not the defaults.
         const loc = location();
         const links = await this.links.load();
         const board = await loadBoard({ exec, sourceFor: this.sourceFor, hosts: this.hosts, config: this.config, links, ctx: { cwd: loc.cwd, on: loc.on } });
@@ -423,11 +436,13 @@ export default class PullRequest extends View {
   startLink(branch, cx) {
     this.linking = { branch };
     if (this.linkInput) this.linkInput.set_value("");
+    this.materialize();
     cx.notify();
   }
 
   linkField() {
     if (!this.linkInput) {
+      if (this.rendering) { this.fieldsDirty = true; return null; }
       this.linkInput = InputState.new({ placeholder: "Search by key or title" });
       this.linkInput.on("change", (_e, cx) => cx.notify());
     }
@@ -483,12 +498,16 @@ export default class PullRequest extends View {
   }
 
   newTicketField() {
-    this.newField ??= InputState.new({ placeholder: "Ticket title" });
+    if (!this.newField) {
+      if (this.rendering) { this.fieldsDirty = true; return null; }
+      this.newField = InputState.new({ placeholder: "Ticket title" });
+    }
     return this.newField;
   }
 
   toggleCreate(cx) {
     this.creating = !this.creating;
+    this.materialize();
     cx.notify();
   }
 
@@ -1053,6 +1072,7 @@ export default class PullRequest extends View {
     if (!checking()) cx.timer.every(2000, cx => {
       const rev = shared("automations.rev") ?? 0;
       if (rev !== this.autoSeen) { this.autoSeen = rev; this.loadAutomations(cx); }
+      if (this.fieldsDirty) this.materialize();
       cx.notify();
     });
   }
@@ -1075,6 +1095,7 @@ export default class PullRequest extends View {
   autoField(id, value, apply, placeholder) {
     let state = this.autoFields.get(id);
     if (!state) {
+      if (this.rendering) { this.fieldsDirty = true; return null; }
       state = InputState.new({ placeholder, value: String(value ?? "") });
       this.autoFields.set(id, state);
       state.on("change", () => apply(this.autoDraft, state.value()));
@@ -1096,6 +1117,7 @@ export default class PullRequest extends View {
     this.autoDraft = { ...automation, trigger: automation.trigger?.cron ? { cron: automation.trigger.cron } : "manual" };
     this.autoPrompt = EditorState.new({ value: automation.prompt ?? "", soft_wrap: true, line_numbers: false, folding: false });
     this.autoNote = null;
+    this.materialize();
     cx.notify();
   }
 
@@ -1250,7 +1272,7 @@ export default class PullRequest extends View {
         const repoName = automation.folder.split("/").filter(Boolean).pop() ?? "repo";
         if (automation.kind === "command") {
           const place = await placeFor({ automation, n, exec, directory, repoName });
-          result = await runCommand({ automation, folder: place.folder, n, hc, run, sleep: (ms) => cx.sleep(ms) });
+          result = await runCommand({ automation, folder: place.folder, n, hc, run, sleep: (ms) => cx.sleep(ms), known: (address) => terminals().some(term => term.address === address) });
         } else {
           const harnesses = (await knownAgents({ on: automation.on })).filter(program => program.installed && program.run?.length);
           result = await runPrompt({ automation, n, hc, run, exec, spaces: spaces(), panes: panes(), agents: agents(), harnesses, directory, repoName });
@@ -1464,7 +1486,25 @@ export default class PullRequest extends View {
     cx.notify();
   }
 
+  // Herdr forbids creating text-box state while drawing. Text boxes are made by `materialize()` (from event handlers
+  // and a timer) and kept on the view; drawing only reads them, and notes when one is missing.
   render(cx) {
+    this.rendering = true;
+    try { return this.paint(cx); } finally { this.rendering = false; }
+  }
+
+  // Runs the draw code outside of a render so the text boxes it asks for get created. The element tree is thrown away.
+  materialize() {
+    this.fieldsDirty = false;
+    try {
+      const t = theme();
+      if (this.mode === "settings") drawSettings(this, t);
+      else if (this.mode === "automations") drawAutomations(this, t);
+      else if (this.mode === "board") drawBoard(this, t);
+    } catch { this.fieldsDirty = true; }
+  }
+
+  paint(cx) {
     if (this.promptEditor) return drawPromptPreview(this, theme());
     if (this.mode === "start") return drawStart(this, theme());
     if (this.mode === "ticket") {

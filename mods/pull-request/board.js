@@ -30,7 +30,8 @@ function ticketCard(view, t, entry) {
 }
 
 function column(view, t, [id, title], entries) {
-  return v_flex().id(`board-${id}`).w(250).flex_none().min_h(0).gap(6).p(8).rounded(8).bg(t.chrome)
+  // h_full: the card list scrolls in an absolute box, so the column must take the row's height, not its content's.
+  return v_flex().id(`board-${id}`).w(250).h_full().flex_none().min_h(0).gap(6).p(8).rounded(8).bg(t.chrome)
     .child(h_flex().gap(6).items_center().child(copy(title, t, 12, "foreground").font_semibold()).child(copy(String(entries.length), t, 11, "dim")))
     .child(div().flex_1().min_h(0).relative().child(v_flex().id(`board-scroll-${id}`).absolute().inset_0().overflow_y_scroll().gap(6)
       .children(entries.map(entry => ticketCard(view, t, entry)))
@@ -55,7 +56,7 @@ function linkPicker(view, t) {
   return v_flex().gap(6).px(12).py(8).flex_none().border_b(1).border_color(t.border)
     .child(h_flex().gap(6).items_center()
       .child(copy(`Link ${view.linking.branch} to`, t, 11).flex_none())
-      .child(div().flex_1().min_w(0).px(6).py(2).rounded(5).border_1().border_color(t.border).child(Input.new(view.linkField())))
+      .child(div().flex_1().min_w(0).px(6).py(2).rounded(5).border_1().border_color(t.border).h(24).child(view.linkField() ? Input.new(view.linkField()) : div()))
       .child(button(t, "link-cancel", "Cancel", (_e, cx) => view.cancelLink(cx))))
     .when(!results.length, el => el.child(copy("No ticket without a branch matches", t, 11, "dim")))
     .children(results.map(entry => h_flex().id(`link-pick-${entry.conn}-${entry.ticket.key}`).gap(6).px(6).py(3).rounded(4).min_w(0).items_center()
@@ -70,7 +71,7 @@ export function drawBoard(view, t) {
   return v_flex().id("tickets").size_full().min_h(0).bg(t.background).text_color(t.foreground)
     .child(toolbar(view, t, board))
     .when(view.creating, el => el.child(h_flex().gap(6).items_center().px(12).py(8).border_b(1).border_color(t.border)
-      .child(div().flex_1().min_w(0).px(6).py(2).rounded(5).border_1().border_color(t.border).child(Input.new(view.newTicketField())))
+      .child(div().flex_1().min_w(0).px(6).py(2).rounded(5).border_1().border_color(t.border).h(24).child(view.newTicketField() ? Input.new(view.newTicketField()) : div()))
       .child(button(t, "ticket-create", "Create", (_e, cx) => view.createTicket(cx), { primary: true }))))
     .when(Boolean(view.linking), el => el.child(linkPicker(view, t)))
     .when(Boolean(view.boardNote), el => el.child(copy(view.boardNote, t, 11, "working").px(12).py(5).flex_none()))
@@ -79,6 +80,6 @@ export function drawBoard(view, t) {
     .when(Boolean(empty), el => el.child(v_flex().p(12).gap(8).child(copy(empty, t, 12))
       .when(board?.kind === "ok", r => r.child(button(t, "board-choose", "Choose trackers", (_e, cx) => view.openSettings({ section: "repos" }, cx), { primary: true })))))
     .when(!board, el => el.child(copy("Loading tickets…", t, 12).p(12)))
-    .when(board?.kind === "ok" && board.trackers.length > 0, el => el.child(h_flex().id("board-columns").flex_1().min_h(0).gap(8).p(12).items_start().overflow_x_scroll()
+    .when(board?.kind === "ok" && board.trackers.length > 0, el => el.child(h_flex().id("board-columns").flex_1().min_h(0).gap(8).p(12).items_stretch().overflow_x_scroll()
       .children(COLUMNS.map(spec => column(view, t, spec, board.columns[spec[0]])))));
 }

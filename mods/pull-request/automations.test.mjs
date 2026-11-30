@@ -188,7 +188,7 @@ test("a command run is kept as a tab and waited on past hc wait's timeout until 
   assert.deepEqual(calls[0], ["run", "--bg", "--no-parent", "--json", "--name", "nightly-tests-4", "--cwd", "/r", "--", "sh", "-c", "npm test; echo $HOME"]);
   assert.deepEqual(actions, [["terminal.keep", { terminal: "t7", place: "tab" }]]);
   assert.equal(calls.filter(c => c[0] === "wait").length, 4);
-  assert.deepEqual(calls[1], ["wait", "--json", "--timeout", "60", "t7"]);
+  assert.deepEqual(calls[1], ["wait", "--json", "--timeout", "20", "t7"]);
   assert.deepEqual([result.status, result.terminal], ["ok", "t7"]);
   const failing = await runCommand({ automation: { name: "x", command: "false" }, folder: "/r", n: 1, sleep: async () => {}, run() {},
     hc: async (argv) => argv[0] === "run" ? { code: 0, stdout: '{"address":"t8"}', stderr: "" } : { code: 0, stdout: '{"ended":true,"exit_code":3}', stderr: "" } });
@@ -197,6 +197,49 @@ test("a command run is kept as a tab and waited on past hc wait's timeout until 
     hc: async (argv) => argv[0] === "run" ? { code: 0, stdout: '{"address":"t9"}', stderr: "" } : { code: 1, stdout: '{"error":{"kind":"not_found"}}', stderr: "" } });
   assert.equal(lost.status, "lost");
   await assert.rejects(runCommand({ automation: { name: "x", command: "x" }, folder: "/r", n: 1, sleep: async () => {}, run() {}, hc: async () => ({ code: 1, stdout: "", stderr: "no core" }) }), /no core/);
+});
+
+test("a wait that the host kills after 30 s does not fail the run: it is retried, and the run keeps its terminal", async () => {
+  const waits = [], sleeps = [];
+  let clock = 0;
+  // A run of several wait windows; the host rejects the second wait the way herdr.hc does when it stops a slow call.
+  const hc = async (argv) => {
+    if (argv[0] === "run") return { code: 0, stdout: '{"address":"t29"}', stderr: "" };
+    waits.push(argv);
+    if (waits.length === 2) throw new Error("`herdr.hc`: hc took longer than 30 s and was stopped");
+    return { code: 0, stdout: JSON.stringify(waits.length < 5 ? { ended: false, reason: "timeout" } : { ended: true, reason: "exit", exit_code: 0 }), stderr: "" };
+  };
+  const result = await runCommand({ automation: { name: "Slow", command: "sleep 90" }, folder: "/r", n: 2, hc, run() {}, sleep: async ms => { sleeps.push(ms); }, now: () => (clock += 25000) });
+  assert.deepEqual([result.status, result.terminal], ["ok", "t29"]);
+  assert.equal(waits.length, 5);
+  assert.ok(waits.every(argv => Number(argv[3]) <= 20), "every wait asks for well under the host's 30 s limit");
+  assert.deepEqual(sleeps, [5000]);
+  // a call that keeps being killed ends as lost, with its terminal, not as a failed start
+  const dead = await runCommand({ automation: { name: "x", command: "x" }, folder: "/r", n: 1, run() {}, sleep: async () => {},
+    hc: async (argv) => { if (argv[0] === "run") return { code: 0, stdout: '{"address":"t30"}', stderr: "" }; throw new Error("hc took longer than 30 s"); } });
+  assert.deepEqual([dead.status, dead.terminal], ["lost", "t30"]);
+  assert.match(dead.note, /30 s/);
+  // a failure right after launch still reports the terminal
+  const broken = await runCommand({ automation: { name: "x", command: "x" }, folder: "/r", n: 1, sleep: async () => {},
+    run() { throw new Error("no such command"); }, hc: async () => ({ code: 0, stdout: '{"address":"t31"}', stderr: "" }) });
+  assert.deepEqual([broken.status, broken.terminal], ["lost", "t31"]);
+  await assert.rejects(runCommand({ automation: { name: "x", command: "x" }, folder: "/r", n: 1, sleep: async () => {}, run() {}, hc: async () => { throw new Error("core down"); } }), /core down/);
+});
+
+test("the terminal is kept only once the window lists it", async () => {
+  const order = [];
+  let polls = 0;
+  const hc = async (argv) => {
+    order.push(argv[0]);
+    return argv[0] === "run" ? { code: 0, stdout: '{"address":"t2b"}', stderr: "" } : { code: 0, stdout: '{"ended":true,"reason":"exit","exit_code":0}', stderr: "" };
+  };
+  await runCommand({ automation: { name: "x", command: "x" }, folder: "/r", n: 1, hc, known: (address) => { polls++; order.push(`known:${address}`); return polls > 3; },
+    sleep: async ms => { order.push(`sleep:${ms}`); }, run: (name, args) => order.push(`${name}:${args.terminal}:${args.place}`) });
+  assert.deepEqual(order, ["run", "known:t2b", "sleep:250", "known:t2b", "sleep:250", "known:t2b", "sleep:250", "known:t2b", "terminal.keep:t2b:tab", "wait"]);
+  // it never waits forever for a window that does not answer
+  const slept = [];
+  await runCommand({ automation: { name: "x", command: "x" }, folder: "/r", n: 1, hc, known: () => false, sleep: async ms => { slept.push(ms); }, run() {} });
+  assert.equal(slept.length, 20);
 });
 
 test("a prompt goes to an idle agent in the worktree, else starts one in a tab or a new space", async () => {
