@@ -192,6 +192,13 @@ export function createGitlab(exec) {
   return {
     ...GITLAB,
     read,
+    async branchPr(location, branch) {
+      const result = await run(["mr", "view", "--output", "json", "--", branch], { ...location, timeout: 20000 });
+      if (noMergeRequest(result)) return null;
+      if (result.code !== 0) throw failed(result);
+      const mr = JSON.parse(result.stdout);
+      return mr.source_branch === branch ? { number: mr.iid, url: mr.web_url, state: STATE[mr.state], ref: "!" } : null;
+    },
     /** The signed-in user's recent merge requests, open, merged and closed. */
     async list(location, { hostname = DEFAULT_HOST } = {}) {
       // (state=all so the board can see a merge)

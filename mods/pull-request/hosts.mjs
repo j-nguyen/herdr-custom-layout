@@ -1,6 +1,6 @@
 // Code hosts behind one interface (D2). `github` wraps today's data.mjs/actions.mjs functions; `gitlab` is host-gitlab.mjs.
 // Only this file and host-gitlab.mjs run gh/glab for pull requests. Takes `exec` as a parameter; imports nothing from herdr.
-import { createReader, failureLines, ghFailure, readMergeState } from "./data.mjs";
+import { createReader, failureLines, ghFailure, noPullRequest, readMergeState } from "./data.mjs";
 import { createArgs, mergeArgs } from "./actions.mjs";
 import { GITLAB, createGitlab, remoteHostOf } from "./host-gitlab.mjs";
 
@@ -8,14 +8,18 @@ export const GITHUB = { kind: "github", name: "GitHub", noun: "pull request", re
 export const HOSTS = { github: GITHUB, gitlab: GITLAB };
 const DEFAULTS = [["github.com", "github"], ["gitlab.com", "gitlab"]];
 
-/** `git remote -v` output as [{name, host}], once per remote name. */
+/** Returns the host and repository for each Git remote. */
 export function parseRemotes(output) {
   const seen = new Set();
   const remotes = [];
   for (const line of String(output ?? "").split("\n")) {
     const [name, url] = line.split(/\s+/, 2);
     const host = remoteHostOf(url);
-    if (name && host && !seen.has(`${name} ${host}`)) { seen.add(`${name} ${host}`); remotes.push({ name, host }); }
+    if (!name || !host) continue;
+    const path = /^(?:[a-z][\w+.-]*:\/\/(?:[^/@]+@)?[^/\s]+\/|[^/@\s]+@[^/:\s]+:)([\w.-]+(?:\/[\w.-]+)+)\/?$/i.exec(url)?.[1];
+    const repository = path ? `${host}/${path.replace(/\.git$/i, "")}`.toLowerCase() : null;
+    const key = `${name} ${host} ${repository}`;
+    if (!seen.has(key)) { seen.add(key); remotes.push({ name, host, repository }); }
   }
   return remotes;
 }
@@ -51,8 +55,15 @@ export function createGithub(exec) {
   return {
     ...GITHUB,
     read,
+    async branchPr(location, branch) {
+      const result = await exec("gh", ["pr", "view", "--json", "number,url,headRefName,state", "--", branch], { ...location, timeout: 20000 });
+      if (noPullRequest(result)) return null;
+      checked(result);
+      const pr = JSON.parse(result.stdout);
+      return pr.headRefName === branch ? { number: pr.number, url: pr.url, state: pr.state, ref: "#" } : null;
+    },
     async list(location) {
-      const result = await exec("gh", ["pr", "list", "--author", "@me", "--state", "all", "--limit", "50", "--json", "number,title,url,headRefName,state,reviewDecision,statusCheckRollup"], { ...location, timeout: 20000 });
+      const result = await exec("gh", ["pr", "list", "--author", "@me", "--state", "all", "--limit", "50", "--json", "number,title,url,headRefName,state"], { ...location, timeout: 20000 });
       checked(result);
       return JSON.parse(result.stdout).map(pr => ({ number: pr.number, branch: pr.headRefName, state: pr.state, url: pr.url, title: pr.title, summary: pr }));
     },

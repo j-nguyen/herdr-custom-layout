@@ -15,7 +15,7 @@ test("parses remote hosts from https, ssh and scp-style URLs", () => {
   assert.equal(remoteHostOf("git@github.com:o/r.git"), "github.com");
   assert.equal(remoteHostOf("/local/path"), null);
   assert.deepEqual(parseRemotes("origin\tgit@github.com:o/r.git (fetch)\norigin\tgit@github.com:o/r.git (push)\nmirror\thttps://gitlab.com/g/p (fetch)\n"),
-    [{ name: "origin", host: "github.com" }, { name: "mirror", host: "gitlab.com" }]);
+    [{ name: "origin", host: "github.com", repository: "github.com/o/r" }, { name: "mirror", host: "gitlab.com", repository: "gitlab.com/g/p" }]);
 });
 
 test("hostFor picks the repo setting, then a matching connection, then github.com, then gitlab.com, then nothing", () => {
@@ -249,4 +249,5 @@ test("the GitHub host wraps the existing gh calls", async () => {
   assert.equal(await host.rerun({ repo: "o/r", folder: "/w" }, [{ runId: "5" }, { runId: "5" }, {}]), 1);
   assert.deepEqual(calls[1][1], ["run", "rerun", "5", "--repo", "o/r", "--failed"]);
   assert.deepEqual(await host.list({ cwd: "/w", on: null }), []);
+  assert.equal(calls[2][1].at(-1), "number,title,url,headRefName,state");
 });

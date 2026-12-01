@@ -8,13 +8,17 @@ const hooks = registerHooks({
     const modules = {
       herdr: "agents appHome checking closeOverlay exec focused hc home knownAgents layout notify openOverlay panes pickFolder props readTextFile run setShared settings shared spaces terminals theme window writeTextFile",
       "gpui-kit": "View div image svg",
-      "gpui-base": "Editor EditorState Input InputState TextareaState h_flex TextView v_flex",
+      "gpui-base": "Editor EditorState Input InputState Scrollbar TextareaState h_flex TextView v_flex",
     };
     if (!modules[specifier]) return next(specifier, context);
     const host = `globalThis[Symbol.for(${JSON.stringify(symbol)})]`;
     const source = modules[specifier].split(" ").map(name => {
       if (name === "View") return "export class View {}";
       if (name === "TextView") return `export const TextView = { markdown: (...args) => ${host}.markdown(...args) };`;
+      if (name === "Scrollbar") return `export const Scrollbar = {
+        horizontal: id => ${host}.scrollbar?.("horizontal", id) ?? ${host}.div(),
+        vertical: id => ${host}.scrollbar?.("vertical", id) ?? ${host}.div(),
+      };`;
       if (["Editor", "EditorState", "Input", "InputState", "TextareaState"].includes(name)) return `export const ${name} = { new: (...args) => ${host}.${name}(...args) };`;
       return `export const ${name} = (...args) => ${host}.${name}(...args);`;
     }).join("\n");
@@ -714,15 +718,13 @@ test("nothing creates text-box state while drawing: settings, the automation edi
 
   const board = opened(f, { view: "board" });
   const entry = { conn: "c", ticket: { key: "ENG-1", title: "One", status: "Todo" }, branch: null, pr: null, column: "todo" };
-  board.board = { kind: "ok", canCreate: true, trackers: [{ id: "c" }], errors: [], columns: { todo: [entry], progress: [], review: [], done: [], untracked: [{ branch: "x", pr: null }] } };
+  board.board = { kind: "ok", canCreate: true, trackers: [{ id: "c" }], errors: [], columns: { todo: [entry], progress: [], review: [], done: [] } };
   assert.equal(board.render(f.cx), widget);
   board.toggleCreate(f.cx);
-  board.startLink("x", f.cx);
   inputs.length = 0;
   assert.equal(board.render(f.cx), widget);
-  assert.equal(inputs.length, 2, "the new-ticket box and the link search box");
+  assert.equal(inputs.length, 1, "the new-ticket box");
   board.creating = false;
-  board.linking = null;
   assert.equal(board.render(f.cx), widget);
 });
 
@@ -781,7 +783,7 @@ test("the Integrations and Tickets tabs draw every section without a bad child",
   const entry = { conn: "c", ticket: { key: "ENG-1", title: "One", status: "Todo", labels: [] }, branch: "ENG-1-x", pr: { number: 3 }, column: "review" };
   for (const state of [null, { kind: "remote" }, { kind: "ok", trackers: [], columns: {}, errors: [] },
     { kind: "ok", canCreate: true, trackers: [{ id: "c" }], errors: [{ name: "C", message: "down" }],
-      columns: { todo: [], progress: [], review: [entry], done: [], untracked: [{ branch: "x", pr: null }, { branch: "y", pr: { number: 2, title: "T", url: "https://github.com/o/r/pull/2" } }] } }]) {
+      columns: { todo: [], progress: [], review: [entry], done: [] } }]) {
     board.board = state;
     board.creating = Boolean(state?.canCreate);
     assert.equal(drawBoard(board, theme), widget);
@@ -858,17 +860,19 @@ test("the board reads trackers, links branches and moves a ticket once when its 
   f.files.set(`${DIR}/integrations.json`, JSON.stringify({ version: 1, connections: [{ id: "t", kind: "command", role: "tracker", name: "Tracker", command: "/opt/t", keyPattern: "^[A-Z]+-\\d+$" }],
     repos: { [key]: { tickets: ["t"], scope: {}, host: null } }, statusMap: { t: { writeBack: true, onPr: "In Review" } }, branch: {} }));
   const tracker = [];
-  f.state.git = async argv => argv[0] === "rev-parse" ? ok("/checkout\n/checkout/.git\n") : argv[0] === "remote" ? ok("origin\tgit@github.com:o/r.git (fetch)\n") : ok("main\nENG-1-start\n");
+  let status = "Todo";
+  f.state.git = async argv => argv[0] === "rev-parse" ? ok("/checkout\n/checkout/.git\n") : argv[0] === "remote" ? ok("origin\tgit@github.com:o/r.git (fetch)\n") : ok("refs/heads/main\nrefs/heads/ENG-1-start\n");
   f.state.gh = async () => ok(JSON.stringify([{ number: 4, headRefName: "ENG-1-start", state: "OPEN", url: "https://github.com/o/r/pull/4", title: "x" }]));
   const exec = globalThis[Symbol.for(symbol)].exec;
   globalThis[Symbol.for(symbol)].exec = (cmd, argv, opts) => {
     if (cmd !== "/opt/t") return exec(cmd, argv, opts);
     tracker.push(argv);
-    return Promise.resolve(ok(argv[0] === "list" ? JSON.stringify([{ key: "ENG-1", title: "One", status: "Todo" }]) : ""));
+    if (argv[0] === "move") status = argv[2];
+    return Promise.resolve(ok(argv[0] === "list" ? JSON.stringify([{ key: "ENG-1", title: "One", status }]) : ""));
   };
   const board = opened(f, { view: "board" });
   await f.flush();
-  board.config = await board.integrations.load();
+  assert.deepEqual(board.board.columns.todo.map(e => [e.ticket.key, e.pr.number, e.branch]), [["ENG-1", 4, "ENG-1-start"]]);
   board.loadBoardNow(f.cx, true);
   await f.flush();
   assert.deepEqual(board.board.columns.review.map(e => [e.ticket.key, e.pr.number, e.branch]), [["ENG-1", 4, "ENG-1-start"]]);
@@ -1260,32 +1264,92 @@ test("Start creates the worktree and space first and keeps them when the tracker
   assert.equal(view.startState.finished, true);
 });
 
-test("untracked work can be linked to a ticket, or made into one", async () => {
+test("the board keeps saved branch links and skips PR queries when write-back is disabled", async () => {
   const f = fixture();
-  const calls = withTracker(f);
-  f.state.git = async argv => argv[0] === "rev-parse" ? ok("/checkout\n/checkout/.git\n") : argv[0] === "remote" ? ok("origin\tgit@github.com:o/r.git (fetch)\n") : ok("main\nspike\n");
-  f.state.gh = async () => ok(JSON.stringify([{ number: 9, headRefName: "spike", state: "OPEN", url: "https://github.com/o/r/pull/9", title: "Spike" }]));
+  const key = JSON.stringify(["machine.box", "/checkout/.git"]);
+  withTracker(f, { repos: { [key]: { tickets: ["t"], scope: {}, host: null } } });
+  f.files.set(`${DIR}/ticket-links.json`, JSON.stringify({ [key]: { spike: { conn: "t", key: "ENG-2" } } }));
+  f.state.git = async argv => argv[0] === "rev-parse" ? ok("/checkout\n/checkout/.git\n") : argv[0] === "remote" ? ok("origin\tgit@github.com:o/r.git (fetch)\n") : ok("refs/heads/main\nrefs/heads/spike\n");
+  let prCalls = 0;
+  f.state.gh = async () => { prCalls++; return ok("[]"); };
   const board = opened(f, { view: "board" });
   await f.flush();
-  board.config = await board.integrations.load();
-  board.config.repos[JSON.stringify(["machine.box", "/checkout/.git"])] = { tickets: ["t"], scope: {}, host: null };
   board.loadBoardNow(f.cx, true);
   await f.flush();
-  assert.deepEqual(board.board.columns.untracked.map(e => e.branch), ["spike"]);
-  board.startLink("spike", f.cx);
-  board.linkField().set_value("two");
-  assert.deepEqual(board.linkResults().map(e => e.ticket.key), ["ENG-2"]);
-  board.linkTo(board.linkResults()[0], f.cx);
+  assert.deepEqual(board.board.columns.todo.map(e => [e.ticket.key, e.branch]), [["ENG-1", null], ["ENG-2", "spike"]]);
+  assert.equal(prCalls, 0);
+});
+
+test("opening a ticket loads its description and comments and looks up its branch once", async () => {
+  const f = fixture();
+  const key = JSON.stringify(["machine.box", "/checkout/.git"]);
+  const teamId = "00000000-0000-0000-0000-000000000001";
+  const id = n => `00000000-0000-0000-0000-${String(n).padStart(12, "0")}`;
+  const branch = "eng-1-feature";
+  const url = "https://github.com/o/r/pull/9";
+  const connection = { id: "t", kind: "linear", teamId, credentialPath: "/app/linear.json" };
+  f.files.set(`${DIR}/integrations.json`, JSON.stringify({ connections: [connection] }));
+  f.sharedValues.set("tickets.selected", { [key]: { conn: "t", key: "ENG-1", branch } });
+  f.sharedValues.set("tickets.data", { [key]: { entries: [{ conn: "t", key: "ENG-1", title: "One", branch }] } });
+  f.state.active = "ticket";
+  f.state.git = async argv => argv[0] === "remote" ? ok("origin\tgit@github.com:o/r.git (fetch)\n") : ok("/checkout/.git\n");
+  f.state.gh = async argv => {
+    assert.deepEqual(argv.slice(0, 2), ["pr", "view"]);
+    assert.deepEqual(argv.slice(-2), ["--", branch]);
+    return json({ number: 9, url, headRefName: branch, state: "OPEN" });
+  };
+  const native = globalThis[Symbol.for(symbol)], exec = native.exec;
+  const requests = [];
+  native.exec = (command, argv, options) => {
+    if (command !== "python3") return exec(command, argv, options);
+    const request = JSON.parse(argv[2]);
+    const { after } = request.body.variables;
+    requests.push(after);
+    assert.match(request.body.query, /^query TicketDetails/);
+    return Promise.resolve(json({ ok: true, status: 200, data: { data: { issue: { identifier: "ENG-1", title: "One", team: { id: teamId },
+      state: { name: "In progress" }, description: "### Implement this", comments: {
+        nodes: [{ id: id(after ? 3 : 2), body: after ? "Second page" : "A comment", user: { name: "Dev" } }],
+        pageInfo: { hasNextPage: !after, endCursor: after ? null : "next" },
+      } } } } }));
+  };
+  const view = opened(f, { view: "ticket" });
+  view.syncTicket(f.cx);
   await f.flush();
-  const links = JSON.parse(f.files.get(`${DIR}/ticket-links.json`));
-  assert.deepEqual(Object.values(links)[0].spike, { conn: "t", key: "ENG-2", column: "" });
-  assert.deepEqual(board.board.columns.review.map(e => [e.ticket.key, e.branch, e.pr.number]), [["ENG-2", "spike", 9]]);
-  assert.deepEqual(board.board.columns.untracked, []);
-  assert.equal(board.canCreateFromPr(), true);
-  const [again] = [{ branch: "spike", pr: { number: 9, title: "Spike", url: "https://github.com/o/r/pull/9" } }];
-  board.createFromPr(again, f.cx);
+  view.syncTicket(f.cx);
   await f.flush();
-  assert.deepEqual(calls.find(argv => argv[0] === "create"), ["create", "--title", "Spike", "--body", "Created from https://github.com/o/r/pull/9"]);
+  assert.equal(view.ticketDetails.ticket.body, "### Implement this");
+  assert.deepEqual(view.ticketDetails.comments.map(comment => comment.body), ["A comment"]);
+  assert.equal(view.ticketPrLookup.pr.url, url);
+  view.loadTicketDetails(f.cx, true);
+  view.syncTicket(f.cx);
+  await f.flush();
+  assert.deepEqual(view.ticketDetails.comments.map(comment => comment.body), ["A comment", "Second page"]);
+  assert.deepEqual(requests, [null, "next"]);
+  assert.equal(f.outputs.calls.filter(([command]) => command === "gh").length, 1);
+
+  const rendered = [], ids = [], bodies = [], scrollbars = [];
+  const widget = new Proxy({}, { get: (_target, name) => name === "when" ? (on, render) => { if (on) render(widget); return widget; }
+    : name === "child" ? (child) => { if (typeof child === "string") rendered.push(child); return widget; }
+    : name === "id" ? (id) => { ids.push(id); return widget; } : () => widget });
+  for (const name of ["div", "h_flex", "v_flex"]) native[name] = () => widget;
+  native.markdown = (_id, body) => { bodies.push(body); return widget; };
+  native.scrollbar = (axis, id) => { scrollbars.push([axis, id]); return widget; };
+  const theme = new Proxy({}, { get: () => "#333" });
+  const { drawBoard } = await import("./board.js");
+  const { drawTicket } = await import("./ticket.js");
+  const linked = { conn: "t", column: "progress", ticket: { key: "ENG-1", title: "One", body: "A description" }, branch, pr: { number: 9, url } };
+  const unlinked = { conn: "t", column: "progress", ticket: { key: "ENG-2", title: "Two" } };
+  drawBoard({ board: { kind: "ok", trackers: [{}], canCreate: true, columns: { todo: [], progress: [linked, unlinked], review: [], done: [] } } }, theme);
+  assert.ok(rendered.includes("A description") && rendered.includes(branch));
+  assert.ok(ids.includes("pr-t-ENG-1") && ids.includes("start-t-ENG-2"));
+  assert.equal(ids.includes("start-t-ENG-1"), false);
+  assert.deepEqual(scrollbars, [["vertical", "board-scroll-todo"], ["vertical", "board-scroll-progress"],
+    ["vertical", "board-scroll-review"], ["vertical", "board-scroll-done"], ["horizontal", "board-columns"]]);
+  drawTicket(view, theme);
+  assert.deepEqual(bodies, ["### Implement this", "A comment", "Second page"]);
+  assert.deepEqual(scrollbars.at(-1), ["vertical", "ticket-scroll-t-ENG-1"]);
+  drawTicket({ ticketItem: { selected: { conn: "t", key: "ENG-2" } } }, theme);
+  assert.deepEqual(scrollbars.at(-1), ["vertical", "ticket-scroll-t-ENG-2"]);
 });
 
 test("the scheduler runs due schedules and queued runs once, skips overlaps and offers missed runs", async () => {

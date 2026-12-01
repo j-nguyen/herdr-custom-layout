@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildBoard, columnOf, createLinksStore, keyInBranch, linkBranch, loadBoard, markMoved, pendingWritebacks, updateLinkedTicket, writeBacks } from "./board.mjs";
+import { buildBoard, canStartTicket, columnOf, createLinksStore, linkBranch, loadBoard, markMoved, pendingWritebacks, updateLinkedTicket, writeBacks } from "./board.mjs";
 import { createHosts } from "./hosts.mjs";
 import { normalize, repoKeyOf } from "./integrations.mjs";
 import { createSources } from "./sources.mjs";
@@ -11,37 +11,76 @@ const entry = (key, status, extra = {}) => ({ conn, ticket: { key, title: `Ticke
 const ids = (list) => list.map(item => item.ticket?.key ?? item.branch);
 
 test("branch names link to a known ticket key, whole words only", () => {
-  assert.equal(keyInBranch("ENG-12-fix-login", ["ENG-12", "ENG-1"], pattern), "ENG-12");
-  assert.equal(keyInBranch("eng-12/fix", ["ENG-12"], pattern), "ENG-12");
-  assert.equal(keyInBranch("XENG-12", ["ENG-12"], pattern), null);
-  assert.equal(keyInBranch("fix-things", ["ENG-12"], pattern), null);
-  assert.equal(keyInBranch("12-fix", ["12"], "^\\d{1,9}$"), "12");
-  assert.equal(keyInBranch("v2024-x", ["12"], "^\\d{1,9}$"), null);
+  const matchedKey = (branch, keys, keyPattern = pattern) => buildBoard({
+    tickets: keys.map(key => entry(key, "Todo", { pattern: keyPattern })), branches: [branch], prs: [],
+  }).todo.find(item => item.branch === branch)?.ticket.key ?? null;
+  assert.equal(matchedKey("ENG-12-fix-login", ["ENG-12", "ENG-1"]), "ENG-12");
+  assert.equal(matchedKey("eng-12/fix", ["ENG-12"]), "ENG-12");
+  assert.equal(matchedKey("XENG-12", ["ENG-12"]), null);
+  assert.equal(matchedKey("fix-things", ["ENG-12"]), null);
+  assert.equal(matchedKey("12-fix", ["12"], "^\\d{1,9}$"), "12");
+  assert.equal(matchedKey("v2024-x", ["12"], "^\\d{1,9}$"), null);
 });
 
-test("columns follow the plan: to do, in progress (branch), in review (open PR), done, untracked", () => {
+test("branches claim the first available ticket in tracker order", () => {
+  const board = buildBoard({
+    tickets: [entry("12", "Todo", { pattern: "^\\d+$" }), entry("ENG-1", "Todo"),
+      entry("ENG-1", "Todo", { conn: { id: "other" } })],
+    branches: ["ENG-1/12-mixed", "ENG-1-first", "eng-1-second"], prs: [],
+  });
+  assert.deepEqual(board.todo.map(item => [item.conn, item.ticket.key, item.branch]), [
+    ["t", "12", "ENG-1/12-mixed"], ["t", "ENG-1", "ENG-1-first"], ["other", "ENG-1", "eng-1-second"],
+  ]);
+});
+
+test("the board groups by tracker status and only shows tickets", () => {
   const map = { t: { review: "In Review", done: "Shipped", progress: "Doing" } };
   const board = buildBoard({
-    tickets: [entry("ENG-1", "Todo"), entry("ENG-2", "Todo"), entry("ENG-3", "Todo"), entry("ENG-4", "Shipped"), entry("ENG-5", "Doing"), entry("ENG-6", "Todo")],
+    tickets: [entry("ENG-1", "Todo"), entry("ENG-2", "Todo"), entry("ENG-3", "In Review"), entry("ENG-4", "Shipped"), entry("ENG-5", "Doing"), entry("ENG-6", "Todo")],
     branches: ["ENG-2-work", "ENG-3-feature", "scratch", "ENG-6-old"],
     prs: [{ number: 9, branch: "ENG-3-feature", state: "OPEN" }, { number: 10, branch: "stray", state: "OPEN" }, { number: 11, branch: "ENG-6-old", state: "MERGED" }],
     links: {}, statusMap: map,
   });
-  assert.deepEqual(ids(board.todo), ["ENG-1"]);
-  assert.deepEqual(ids(board.progress), ["ENG-2", "ENG-5"]);
+  assert.deepEqual(Object.keys(board), ["todo", "progress", "review", "done"]);
+  assert.deepEqual(ids(board.todo), ["ENG-1", "ENG-2", "ENG-6"]);
+  assert.deepEqual(ids(board.progress), ["ENG-5"]);
   assert.deepEqual(ids(board.review), ["ENG-3"]);
-  assert.deepEqual(ids(board.done), ["ENG-4", "ENG-6"]);
-  assert.deepEqual(ids(board.untracked), ["stray", "scratch"]);
+  assert.deepEqual(ids(board.done), ["ENG-4"]);
+  assert.equal(board.todo[1].branch, "ENG-2-work");
+  assert.equal(board.todo[2].pr.state, "MERGED");
   assert.equal(board.review[0].pr.number, 9);
+});
+
+test("tracker workflow types classify custom statuses and explicit maps take precedence", () => {
+  assert.equal(columnOf({ status: "Implementation", statusType: "started" }), "progress");
+  assert.equal(columnOf({ status: "Ready for review", statusType: "started" }), "review");
+  assert.equal(columnOf({ status: "Released", statusType: "completed" }), "done");
+  assert.equal(columnOf({ status: "Duplicate", statusType: "canceled" }), "done");
+  assert.equal(columnOf({ status: "QA", statusType: "started" }, { review: "QA" }), "review");
+  assert.equal(columnOf({ status: "Paused", statusType: "started" }, { todo: "Paused" }), "todo");
+});
+
+test("tracker PR links associate work for this repo and suppress Start", () => {
+  const pr = (number, repository, branch) => ({ number, repository, branch, state: "OPEN", fromTracker: true });
+  const ticket = (key, pullRequests) => entry(key, "Doing", { ticket: { key, status: "Doing", pullRequests } });
+  const board = buildBoard({
+    tickets: [ticket("ENG-1", [pr(6, "github.com/elsewhere/repo", "foreign"), pr(4, "github.com/o/r", "feature")]),
+      ticket("ENG-2", [pr(7, "github.com/elsewhere/repo", "foreign")]), ticket("ENG-3", [pr(5, "github.com/o/r", null)])],
+    branches: [], prs: [], repositories: new Set(["github.com/o/r"]),
+  });
+  assert.deepEqual(board.progress.map(row => [row.ticket.key, row.branch, row.pr?.number, canStartTicket(row)]), [
+    ["ENG-1", "feature", 4, false], ["ENG-2", null, undefined, true], ["ENG-3", null, 5, false],
+  ]);
+  assert.deepEqual(writeBacks(board, { t: { writeBack: true, onPr: "Review" } }), []);
 });
 
 test("an explicit link wins over the branch name and an unknown link is ignored", () => {
   const board = buildBoard({ tickets: [entry("ENG-1", "Todo"), entry("ENG-2", "Todo")], branches: ["ENG-2-misnamed", "other"], prs: [],
     links: { other: { conn: "t", key: "ENG-1" }, "ENG-2-misnamed": { conn: "t", key: "ENG-404" } }, statusMap: {} });
-  assert.deepEqual(ids(board.progress), ["ENG-1", "ENG-2"]);
-  assert.deepEqual(board.progress.map(item => item.branch), ["other", "ENG-2-misnamed"]);
-  assert.deepEqual(columnOf({ status: "closed" }, {}, {}), "done");
-  assert.deepEqual(columnOf({ status: "closed" }, { done: "Shipped" }, {}), "todo");
+  assert.deepEqual(ids(board.todo), ["ENG-1", "ENG-2"]);
+  assert.deepEqual(board.todo.map(item => item.branch), ["other", "ENG-2-misnamed"]);
+  assert.equal(columnOf({ status: "closed" }), "done");
+  assert.equal(columnOf({ status: "closed" }, { done: "Shipped" }), "todo");
   assert.throws(() => linkBranch({}, "--evil", "t", "ENG-1"), /Invalid branch/);
 });
 
@@ -144,12 +183,12 @@ test("competing board copies only let the persisted claim owner send a move", as
   assert.equal(f.moves(), 1);
 });
 
-test("a merged PR moves its ticket once, only when mapped and not already done; merged PRs are not untracked", () => {
+test("a merged PR can move an active ticket once when write-back is enabled", () => {
   const statusMap = { t: { writeBack: true, onMerge: "Shipped", done: "Done" } };
   const build = (status, prs) => buildBoard({ tickets: [entry("ENG-5", status)], branches: ["ENG-5-x"], prs, links: {}, statusMap });
   const merged = [{ number: 2, branch: "ENG-5-x", state: "MERGED" }];
   const columns = build("Doing", merged);
-  assert.deepEqual(ids(columns.done), ["ENG-5"]);
+  assert.deepEqual(ids(columns.progress), ["ENG-5"]);
   const plan = writeBacks(columns, statusMap, {});
   assert.deepEqual(plan, [{ conn: "t", key: "ENG-5", branch: "ENG-5-x", status: "Shipped", column: "done" }]);
   assert.deepEqual(writeBacks(columns, statusMap, markMoved({}, plan[0])), []);
@@ -157,8 +196,6 @@ test("a merged PR moves its ticket once, only when mapped and not already done; 
   assert.deepEqual(writeBacks(columns, { t: { ...statusMap.t, writeBack: false } }, {}), []);
   assert.deepEqual(writeBacks(columns, { t: { ...statusMap.t, onMerge: "" } }, {}), []);
   assert.deepEqual(writeBacks(build("Doing", [{ number: 3, branch: "ENG-5-x", state: "OPEN" }]), statusMap, {}).map(p => p.column), []);
-  const stray = buildBoard({ tickets: [], branches: [], prs: [{ number: 7, branch: "old", state: "MERGED" }, { number: 8, branch: "new", state: "OPEN" }], links: {}, statusMap: {} });
-  assert.deepEqual(ids(stray.untracked), ["new"]);
 });
 
 test("a branch with several PRs uses the open one, then the merged one, then the newest", () => {
@@ -167,10 +204,10 @@ test("a branch with several PRs uses the open one, then the merged one, then the
     const board = buildBoard({ tickets: [entry("ENG-9", "Todo")], branches: ["ENG-9-x"], prs, links: {}, statusMap });
     return Object.entries(board).filter(([, list]) => list.length).map(([name, list]) => [name, list[0].pr?.number]);
   };
-  assert.deepEqual(place([{ number: 12, branch: "ENG-9-x", state: "OPEN" }, { number: 10, branch: "ENG-9-x", state: "CLOSED" }]), [["review", 12]]);
-  assert.deepEqual(place([{ number: 10, branch: "ENG-9-x", state: "CLOSED" }, { number: 12, branch: "ENG-9-x", state: "OPEN" }]), [["review", 12]]);
-  assert.deepEqual(place([{ number: 10, branch: "ENG-9-x", state: "CLOSED" }, { number: 11, branch: "ENG-9-x", state: "MERGED" }, { number: 9, branch: "ENG-9-x", state: "CLOSED" }]), [["done", 11]]);
-  assert.deepEqual(place([{ number: 9, branch: "ENG-9-x", state: "CLOSED" }, { number: 10, branch: "ENG-9-x", state: "CLOSED" }]), [["progress", 10]]);
+  assert.deepEqual(place([{ number: 12, branch: "ENG-9-x", state: "OPEN" }, { number: 10, branch: "ENG-9-x", state: "CLOSED" }]), [["todo", 12]]);
+  assert.deepEqual(place([{ number: 10, branch: "ENG-9-x", state: "CLOSED" }, { number: 12, branch: "ENG-9-x", state: "OPEN" }]), [["todo", 12]]);
+  assert.deepEqual(place([{ number: 10, branch: "ENG-9-x", state: "CLOSED" }, { number: 11, branch: "ENG-9-x", state: "MERGED" }, { number: 9, branch: "ENG-9-x", state: "CLOSED" }]), [["todo", 11]]);
+  assert.deepEqual(place([{ number: 9, branch: "ENG-9-x", state: "CLOSED" }, { number: 10, branch: "ENG-9-x", state: "CLOSED" }]), [["todo", 10]]);
 });
 
 test("links are stored per repo with a stale-write retry", async () => {
@@ -189,28 +226,37 @@ test("links are stored per repo with a stale-write retry", async () => {
   assert.ok([...files.keys()].every(path => path.startsWith("/d/")));
 });
 
-test("loadBoard reads trackers, branches and PRs, and a failing tracker does not hide the rest", async () => {
+test("loadBoard reads PRs for write-back and keeps tickets from working trackers", async () => {
   const key = repoKeyOf(null, "/r/.git");
   const config = normalize({ connections: [{ id: "t", kind: "command", command: "/opt/t", keyPattern: pattern }, { id: "bad", kind: "command", command: "/opt/bad" }],
-    repos: { [key]: { tickets: ["t", "bad"], host: null } }, statusMap: { t: { done: "Shipped" } } });
+    repos: { [key]: { tickets: ["t", "bad"], host: null } }, statusMap: { t: { writeBack: true, onPr: "In Review", done: "Shipped" } } });
   const calls = [];
   const exec = async (cmd, argv) => {
     calls.push([cmd, argv]);
     if (cmd === "git" && argv.includes("--show-toplevel")) return { code: 0, stdout: "/r\n/r/.git\n", stderr: "" };
     if (cmd === "git" && argv[0] === "remote") return { code: 0, stdout: "origin\tgit@github.com:o/r.git (fetch)\n", stderr: "" };
-    if (cmd === "git") return { code: 0, stdout: "main\nENG-1-start\n", stderr: "" };
+    if (cmd === "git") return { code: 0, stdout: "refs/heads/main\nrefs/remotes/origin/ENG-1-start\nrefs/remotes/origin/HEAD\n", stderr: "" };
     if (cmd === "gh") return { code: 0, stdout: JSON.stringify([{ number: 4, headRefName: "ENG-1-start", state: "OPEN", url: "https://github.com/o/r/pull/4", title: "x" }]), stderr: "" };
     if (cmd === "/opt/bad") return { code: 1, stdout: "", stderr: "tracker down" };
     return { code: 0, stdout: JSON.stringify([{ key: "ENG-1", title: "One", status: "Todo" }]), stderr: "" };
   };
   const board = await loadBoard({ exec, sourceFor: createSources({ exec }), hosts: createHosts(exec), config, links: {}, ctx: { cwd: "/r/src", on: null } });
   assert.equal(board.kind, "ok");
-  assert.deepEqual(ids(board.columns.review), ["ENG-1"]);
+  assert.deepEqual(ids(board.columns.todo), ["ENG-1"]);
+  assert.equal(board.columns.todo[0].pr.number, 4);
   assert.deepEqual(board.errors, [{ name: "Custom command", message: "tracker down" }]);
   assert.equal(board.repoKey, key);
   assert.equal(board.canCreate, false);
   assert.equal(board.host, "github");
   assert.ok(calls.some(([cmd, argv]) => cmd === "/opt/t" && argv.join(" ") === "list --scope mine"));
+  for (const override of [{ writeBack: false }, { onlyOnStart: true }, { onPr: "" }]) {
+    calls.length = 0;
+    const withoutPrs = await loadBoard({ exec, sourceFor: createSources({ exec }), hosts: createHosts(exec),
+      config: { ...config, statusMap: { t: { ...config.statusMap.t, ...override } } }, links: {}, ctx: { cwd: "/r/src", on: null } });
+    assert.equal(withoutPrs.columns.todo[0].branch, "ENG-1-start");
+    assert.equal(withoutPrs.columns.todo[0].pr, null);
+    assert.equal(calls.some(([cmd]) => cmd === "gh"), false);
+  }
   const none = await loadBoard({ exec: async () => ({ code: 128, stdout: "", stderr: "" }), sourceFor: () => null, hosts: {}, config, links: {}, ctx: { cwd: "/x", on: null } });
   assert.equal(none.kind, "remote");
 });

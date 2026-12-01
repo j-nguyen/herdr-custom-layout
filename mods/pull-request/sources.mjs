@@ -58,12 +58,13 @@ export function checkKey(key, pattern) {
 const cap = (value, limit) => cleanText(value).slice(0, limit);
 
 /** One tracker item in the shape the board draws. Every string is cleaned and capped; the URL must be http(s). */
-export function normalizeTicket(raw, { pattern, urlOf } = {}) {
+export function normalizeTicket(raw, { pattern, urlOf, bodyLimit = LIMIT.body } = {}) {
   const key = String(raw?.key ?? "");
   if (!keyOk(key, pattern)) return null;
   const url = webUrl(raw.url) ?? (urlOf ? webUrl(urlOf(key)) : null);
   return { key, title: cap(raw.title, LIMIT.title), status: cap(raw.status, LIMIT.status), url,
-    body: cap(raw.body, LIMIT.body), assignee: cap(raw.assignee, LIMIT.assignee),
+    ...(typeof raw.statusType === "string" && { statusType: cap(raw.statusType, 40).toLowerCase() }),
+    body: cap(raw.body, bodyLimit), assignee: cap(raw.assignee, LIMIT.assignee),
     labels: (Array.isArray(raw.labels) ? raw.labels : []).slice(0, 10).map(label => cap(label, LIMIT.label)).filter(Boolean) };
 }
 
@@ -88,7 +89,7 @@ const ADAPTERS = { github: githubSource, gitlab: gitlabSource, local: localSourc
 
 /**
  * `sourceFor(connection, { cwd, on })` → TicketSource. `deps` = { exec, read, write, trackerHttp }.
- * { kind, caps, keyPattern, url(key), list({scope}), get(key), create(f), move(key, status), assign(key), checkAuth?(), metadata?() }
+ * { kind, caps, keyPattern, url(key), list({scope}), get(key), details(key, after), create(f), move(key, status), assign(key), checkAuth?(), metadata?() }
  */
 export function createSources(deps) {
   return function sourceFor(connection, ctx = {}) {
@@ -103,6 +104,12 @@ export function createSources(deps) {
       ...(source.checkAuth && { checkAuth: source.checkAuth, metadata: source.metadata }),
       url: (key) => webUrl(source.url?.(key)) ?? null,
       list: guard("list"), get: async (key) => source.get(checkKey(key, source.keyPattern)),
+      details: async (key, after = null) => {
+        checkKey(key, source.keyPattern);
+        if (!source.details) return { ticket: await source.get(key), comments: null, next: null };
+        const page = await source.details(key, after);
+        return { ...page, comments: page.comments.map(comment => ({ ...comment, body: cap(comment.body, 16000), author: cap(comment.author, LIMIT.assignee) })) };
+      },
       create: guard("create"),
       move: async (key, status) => {
         checkKey(key, source.keyPattern);

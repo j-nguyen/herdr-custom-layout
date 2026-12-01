@@ -158,8 +158,8 @@ export default class Tabs extends View {
         .child(div().id(`tab-title-${c.id}`).max_w(170).truncate().tooltip(name).child(c.zoomed ? `${name} Z` : name))
         .when(c.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
         .when(c.status === "blocked" || c.status === "done", el => el.child(div().size(6).rounded(3).bg(t[c.status])))
-        .when(c.active, el => el.child(h_flex().id(`close-${c.id}`).size(26).flex_none().items_center().justify_center().rounded(6)
-          .text_color(t.muted).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+        .when(c.active || c.name === "Integrations", el => el.child(h_flex().id(`close-${c.id}`).size(26).flex_none().items_center().justify_center().rounded(6)
+          .text_color(t.muted).cursor_pointer().tooltip(`Close ${name}`).hover(s => s.bg(t.hover).text_color(t.foreground))
           .on_mouse_down("left", stopClose).on_mouse_up("left", stopClose)
           .on_click((e, cx) => { stopClose(e, cx); run("tab.close", { id: c.id }); })
           .child(svg("mods/pane/close.svg").size(12))));

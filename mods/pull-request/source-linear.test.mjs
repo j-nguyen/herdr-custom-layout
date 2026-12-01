@@ -10,7 +10,7 @@ const project = { id: projectId, name: "App" };
 const status = "Needs verification for the complete release checklist";
 const page = (nodes, endCursor = null) => ({ nodes, pageInfo: { hasNextPage: endCursor !== null, endCursor } });
 const issue = { id: issueId, identifier: "ENG-123", title: "Fix example", description: "**Markdown**",
-  url: "https://linear.app/example/issue/ENG-123/fix-example", team, project, state: { name: status }, assignee: { name: "Dev" },
+  url: "https://linear.app/example/issue/ENG-123/fix-example", team, project, state: { name: status, type: "started" }, assignee: { name: "Dev" },
   labels: { nodes: [{ name: "bug" }] } };
 
 function fixture(options = {}) {
@@ -29,6 +29,7 @@ function fixture(options = {}) {
       TeamItems: () => ({ team: { ...team, projects: page([project]), states: page(options.states ?? [{ id: stateId, name: "Done" }, { id: id(6), name: status }]) } }),
       TeamProject: () => ({ team: { ...team, projects: { nodes: [project] } } }),
       Ticket: () => ({ issue: options.issue ?? issue }),
+      TicketDetails: () => ({ issue: { ...(options.issue ?? issue), comments: options.comments?.(variables.after) ?? page([]) } }),
       Tickets: () => ({ issues: options.pages?.(variables.after) ?? page([issue]) }),
       UpdateTicket: () => ({ issueUpdate: { success: options.success ?? true } }),
       CreateTicket: () => ({ issueCreate: { success: true, issue } }),
@@ -44,7 +45,7 @@ test("Linear discovers selected metadata and runs all five operations with Graph
   const metadata = await source.metadata();
   assert.deepEqual(metadata, { teams: [{ id: id(100), name: "Other" }, team], projects: [project], statuses: ["Done", status], truncated: false });
   const [ticket] = await source.list();
-  assert.deepEqual(ticket, { key: "ENG-123", title: "Fix example", status, url: issue.url, body: "**Markdown**", assignee: "Dev", labels: ["bug"] });
+  assert.deepEqual(ticket, { key: "ENG-123", title: "Fix example", status, statusType: "started", url: issue.url, body: "**Markdown**", assignee: "Dev", labels: ["bug"] });
   assert.deepEqual(calls.at(-1)[1].filter, { team: { id: { eq: teamId } }, project: { id: { eq: projectId } }, assignee: { id: { eq: viewerId } } });
   assert.deepEqual(await source.get("ENG-123"), ticket);
   assert.deepEqual(await source.create({ title: "Create", body: "Body\nLine" }), { key: ticket.key, url: ticket.url });
@@ -81,4 +82,22 @@ test("Linear bounds list pages and rejects repeated or stalled cursors", async (
   for (const pages of [() => page([issue], "repeat"), () => page([], "empty")]) {
     await assert.rejects(fixture({ pages }).source.list({ scope: "team" }), { kind: "invalid-response" });
   }
+});
+
+test("Linear reads linked PRs with the list and paginates comments for a selected ticket", async () => {
+  const pr = { url: "https://github.com/o/r/pull/42", metadata: { branch: "eng-123-example", status: "draft" } };
+  const comment = { id: id(300), body: "## Context", createdAt: "2026-12-01T00:00:00Z", user: { name: "Dev" } };
+  const { source, calls } = fixture({ pages: () => page([{ ...issue, attachments: { nodes: [pr, { url: "https://github.com/o/r/issues/9" }] } }]),
+    comments: after => after ? page([{ ...comment, id: id(301), body: "Follow-up" }]) : page([comment], "next") });
+  const [listed] = await source.list({ scope: "team" });
+  assert.deepEqual(listed.pullRequests, [{ number: 42, url: pr.url, repository: "github.com/o/r", ref: "#", branch: "eng-123-example", state: "OPEN", fromTracker: true }]);
+  assert.deepEqual(calls.map(([name]) => name), ["Tickets"]);
+  const first = await source.details(issue.identifier);
+  assert.equal(first.ticket.body, issue.description);
+  assert.deepEqual(first.comments, [{ id: comment.id, body: comment.body, createdAt: comment.createdAt, author: "Dev" }]);
+  assert.equal(first.next, "next");
+  assert.equal((await source.details(issue.identifier, first.next)).comments[0].body, "Follow-up");
+  assert.equal(calls.at(-1)[1].after, "next");
+  const foreign = fixture({ issue: { ...issue, team: { id: id(399) } } });
+  await assert.rejects(foreign.source.details(issue.identifier), { kind: "missing" });
 });

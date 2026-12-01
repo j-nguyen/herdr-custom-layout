@@ -1,12 +1,25 @@
 import { validLinearId } from "./integrations.mjs";
 import { trackerError } from "./source-http.mjs";
-import { ALL_CAPS, MAX_DISCOVERY, MAX_TICKETS, PAGE_SIZE, normalizeList, normalizeTicket, trackerPages, trackerScope } from "./sources.mjs";
+import { ALL_CAPS, MAX_DISCOVERY, MAX_TICKETS, PAGE_SIZE, normalizeTicket, trackerPages, trackerScope } from "./sources.mjs";
 
 const KEY = "^[A-Z][A-Z0-9_]*-[1-9][0-9]*$";
-const ITEM = "identifier title description url team { id } project { id } state { name } assignee { name } labels(first: 10) { nodes { name } }";
+const ITEM = "identifier title description url team { id } project { id } state { name type } assignee { name } labels(first: 10) { nodes { name } }";
+const ATTACHMENTS = "attachments(first: 5) { nodes { url metadata } }";
 const PAGE = "pageInfo { hasNextPage endCursor }";
 const linearUrl = url => typeof url === "string" && /^https:\/\/(?:[A-Za-z0-9-]+\.)*linear\.app\/(?!\/)[^\s\\\x00-\x1f\x7f]*$/.test(url) ? url : null;
 const named = (items) => items.filter(item => validLinearId(item?.id) && typeof item.name === "string").map(({ id, name }) => ({ id, name }));
+const PR_STATES = { draft: "OPEN", open: "OPEN", opened: "OPEN", merged: "MERGED", closed: "CLOSED" };
+
+function attachedPullRequest(attachment) {
+  const { branch, status } = attachment?.metadata ?? {};
+  const url = attachment?.url;
+  const match = typeof url === "string" && /^https:\/\/([a-z\d.-]+)\/([\w.-]+(?:\/[\w.-]+)+)\/(pull|-\/merge_requests)\/([1-9]\d{0,15})\/?$/i.exec(url);
+  const number = Number(match?.[4]);
+  if (!match || !Number.isSafeInteger(number)) return null;
+  return { number, url, repository: `${match[1]}/${match[2]}`.toLowerCase(), ref: match[3] === "pull" ? "#" : "!",
+    branch: typeof branch === "string" && /^(?!-)[^\s\\\x00-\x1f\x7f]{1,255}$/.test(branch) ? branch : null,
+    state: Object.hasOwn(PR_STATES, status) ? PR_STATES[status] : null, fromTracker: true };
+}
 
 function pageOf(connection) {
   if (typeof connection?.pageInfo?.hasNextPage !== "boolean") throw trackerError("invalid-response");
@@ -54,14 +67,17 @@ export function linearSource(connection, { trackerHttp }) {
     return found;
   };
   const inSelection = issue => issue?.team?.id === teamId && (!projectId || issue.project?.id === projectId);
-  const ticketOf = issue => ({ key: issue.identifier, title: issue.title, status: issue.state?.name, url: linearUrl(issue.url),
+  const ticketOf = issue => ({ key: issue.identifier, title: issue.title, status: issue.state?.name, statusType: issue.state?.type, url: linearUrl(issue.url),
     body: issue.description, assignee: issue.assignee?.name, labels: issue.labels?.nodes?.map(label => label.name) });
-  const lookup = async key => {
-    selectedTeam();
-    const { issue } = await graph(`query Ticket($key: String!) { issue(id: $key) { id ${ITEM} } }`, { key });
+  const checkedIssue = (issue, key) => {
     if (!inSelection(issue) || issue.identifier !== key) throw trackerError("missing", "The ticket is outside the selected Linear team or project.");
     if (typeof issue.state?.name !== "string" || !issue.state.name.trim()) throw trackerError("invalid-response");
     return issue;
+  };
+  const lookup = async key => {
+    selectedTeam();
+    const { issue } = await graph(`query Ticket($key: String!) { issue(id: $key) { id ${ITEM} } }`, { key });
+    return checkedIssue(issue, key);
   };
   const update = async (issue, input) => {
     if (!validLinearId(issue.id)) throw trackerError("invalid-response");
@@ -97,11 +113,30 @@ export function linearSource(connection, { trackerHttp }) {
       if (projectId) filter.project = { id: { eq: projectId } };
       if (trackerScope(scope) === "mine") filter.assignee = { id: { eq: (await viewer()).id } };
       const { items } = await trackerPages(async after => pageOf((await graph(`query Tickets($filter: IssueFilter!, $first: Int!, $after: String) {
-        issues(filter: $filter, first: $first, after: $after) { nodes { ${ITEM} } ${PAGE} }
+        issues(filter: $filter, first: $first, after: $after) { nodes { ${ITEM} ${ATTACHMENTS} } ${PAGE} }
       }`, { filter, first: PAGE_SIZE, after })).issues), MAX_TICKETS);
-      return normalizeList(items.filter(inSelection).map(ticketOf), { pattern: KEY });
+      return items.filter(inSelection).flatMap(issue => {
+        const ticket = normalizeTicket(ticketOf(issue), { pattern: KEY });
+        if (!ticket) return [];
+        const attachments = issue.attachments?.nodes;
+        const pullRequests = Array.isArray(attachments) ? attachments.slice(0, 5).map(attachedPullRequest).filter(Boolean) : [];
+        return [pullRequests.length ? { ...ticket, pullRequests } : ticket];
+      });
     },
     async get(key) { return normalizeTicket(ticketOf(await lookup(key)), { pattern: KEY }); },
+    async details(key, after) {
+      selectedTeam();
+      const { issue } = await graph(`query TicketDetails($key: String!, $after: String) {
+        issue(id: $key) { ${ITEM} comments(first: 20, after: $after) { nodes { id body createdAt user { name } } ${PAGE} } }
+      }`, { key, after });
+      const ticket = normalizeTicket(ticketOf(checkedIssue(issue, key)), { pattern: KEY, bodyLimit: 32000 });
+      const page = pageOf(issue.comments);
+      if (!Array.isArray(page.values) || page.values.length > 20 || (page.next !== null && (!page.values.length || page.next === after))) {
+        throw trackerError("invalid-response");
+      }
+      return { ticket, comments: page.values.filter(comment => validLinearId(comment?.id) && typeof comment.body === "string")
+        .map(({ id, body, createdAt, user }) => ({ id, body, createdAt, author: user?.name })), next: page.next };
+    },
     async create({ title, body = "" }) {
       selectedTeam();
       if (projectId) await project();

@@ -2,7 +2,7 @@ import { View, div } from "gpui-kit";
 import { addConnection, createIntegrationsStore, setConnection } from "./integrations.mjs";
 import { createTrackerHttp } from "./source-http.mjs";
 import { createSources } from "./sources.mjs";
-import { createLinksStore, pendingWritebacks, updateLinkedTicket } from "./board.mjs";
+import { buildBoard, createLinksStore, pendingWritebacks, updateLinkedTicket } from "./board.mjs";
 
 const expect = (condition, message) => { if (!condition) throw new Error(message); };
 const files = new Map();
@@ -59,6 +59,14 @@ const [claim] = pendingWritebacks((await store.load())[repoKey]);
 expect(claim.status === status, "The pending writeback lost its exact target");
 expect(await updateLinkedTicket({ store, repoKey, item: claim, source, mode: "check" }) === "reconciled", "Could not reconcile");
 expect(moves === 1 && (await source.get("TEAM-1")).status === status, "The uncertain update replayed or lost its status");
+
+const linear = { id: "linear" };
+const pattern = "^[A-Z][A-Z0-9_]*-[1-9][0-9]*$";
+const tickets = Array.from({ length: 200 }, (_, i) => ({ conn: linear, pattern, ticket: { key: `DEV-${i + 1}`, status: "Todo" } }));
+const branches = ["dev-1-linked", ...Array.from({ length: 1049 }, (_, i) => `dev-${i + 300}-untracked`)];
+const columns = buildBoard({ tickets, branches, prs: [] });
+expect(columns.todo.length === 200 && columns.todo[0].branch === "dev-1-linked", "Large board did not match tickets and branches");
+expect(Object.keys(columns).length === 4, "The board drew a column without tickets");
 
 export default class TrackerFixture extends View {
   render() { return div().child("Native tracker fixture passed"); }

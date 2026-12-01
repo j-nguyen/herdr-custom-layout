@@ -4,10 +4,10 @@ import { agents, appHome, checking, closeOverlay, exec, focused, hc, home, known
 import { backoff, cleanText, commentSnapshot, newComments, nextPoll, statusKey, summary } from "./data.mjs";
 import { draw, drawPicker, drawPromptPreview, splitSend, words } from "./ui.js";
 import { chooseAgent, idle, mergeAction, safePath, sendArgs, taskFor, webUrl, worktreeAgents } from "./actions.mjs";
-import { authStatus, createHosts, createReviewReader, loginCommand } from "./hosts.mjs";
+import { authStatus, createHosts, createReviewReader, loginCommand, matchHost, parseRemotes } from "./hosts.mjs";
 import { BUILTIN, MAX_SEND, TEMPLATE_IDS, createPromptStore, repoHash } from "./prompts.mjs";
 import { API_TRACKERS, createIntegrationsStore, defaultIntegrations, detectRepo, repoKeyOf, setConnection, settingsFor, statusNames, validJiraProject, validJiraType, validLinearId } from "./integrations.mjs";
-import { POLL as BOARD_POLL, createLinksStore, linkBranch, linkCandidates, linksFor, loadBoard, pendingWritebacks, shareable, updateLinkedTicket, writeBacks } from "./board.mjs";
+import { POLL as BOARD_POLL, canStartTicket, createLinksStore, linksFor, loadBoard, pendingWritebacks, shareable, updateLinkedTicket, writeBacks } from "./board.mjs";
 import { createSources, keyOk } from "./sources.mjs";
 import { createTrackerHttp } from "./source-http.mjs";
 import { drawSettings } from "./settings.js";
@@ -433,7 +433,6 @@ export default class PullRequest extends View {
     this.boardDue = 0;
     this.boardDelay = 0;
     this.updatePending = new Set();
-    this.creatingFrom = new Set();
     this.creatingTicket = false;
     this.creating = false;
     if (checking()) return;
@@ -574,82 +573,11 @@ export default class PullRequest extends View {
   // F2: the Start dialog is its own copy of this mod; it reports back through shared("tickets.refresh").
   startDialog(entry, cx) {
     const board = this.board;
-    if (board?.kind !== "ok") return;
+    if (board?.kind !== "ok" || !canStartTicket(entry)) return;
     const loc = location();
     openOverlay({ mod: "pull-request", kind: "dialog", width: 520, height: 560, props: { view: "start", start: {
       ticket: { ...entry.ticket }, conn: entry.conn,
       repo: { folder: board.folder, on: loc.on, key: board.repoKey, name: board.repoName, commonDir: board.commonDir } } } });
-    cx.notify();
-  }
-
-  // F7: link an untracked branch to a ticket, or make a ticket from its PR.
-  startLink(branch, cx) {
-    this.linking = { branch };
-    if (this.linkInput) this.linkInput.set_value("");
-    this.materialize();
-    cx.notify();
-  }
-
-  linkField() {
-    if (!this.linkInput) {
-      if (this.rendering) { this.fieldsDirty = true; return null; }
-      this.linkInput = InputState.new({ placeholder: "Search by key or title" });
-      this.linkInput.on("change", (_e, cx) => cx.notify());
-    }
-    return this.linkInput;
-  }
-
-  linkResults() {
-    return this.board?.kind === "ok" ? linkCandidates(this.board.columns, this.linkInput?.value()) : [];
-  }
-
-  cancelLink(cx) {
-    this.linking = null;
-    cx.notify();
-  }
-
-  linkTo(entry, cx) {
-    const branch = this.linking?.branch, repoKey = this.board?.repoKey;
-    if (!branch || !repoKey) return;
-    this.linking = null;
-    cx.spawn(async cx => {
-      try {
-        await this.links.change(all => ({ ...all, [repoKey]: linkBranch(all[repoKey] ?? {}, branch, entry.conn, entry.ticket.key) }));
-        this.boardNote = null;
-        this.loadBoardNow(cx, true);
-      } catch (error) { this.boardNote = `Could not link ${branch}: ${error.message ?? error}`; }
-      cx.notify();
-    });
-    cx.notify();
-  }
-
-  canCreateFromPr() {
-    return this.board?.kind === "ok" && this.board.trackers.some(c => this.sourceFor(c, { cwd: this.board.folder, on: null })?.caps.create);
-  }
-
-  // Makes a ticket from the PR's title, then links the branch to it.
-  createFromPr(entry, cx) {
-    const board = this.board;
-    if (!entry.pr || board?.kind !== "ok" || this.creatingFrom.has(entry.branch)) return;
-    const loc = location();
-    const connection = board.trackers.find(c => this.sourceFor(c, { cwd: board.folder, on: loc.on })?.caps.create);
-    if (!connection) return;
-    const source = this.sourceFor(connection, { cwd: board.folder, on: loc.on });
-    this.creatingFrom.add(entry.branch);
-    cx.spawn(async cx => {
-      try {
-        if (linksFor(await this.links.load(), board.repoKey)[entry.branch]?.writeback) {
-          this.boardNote = "Resolve the pending tracker update before creating a linked ticket.";
-          return;
-        }
-        const made = await source.create({ title: entry.pr.title ?? entry.branch, body: `Created from ${entry.pr.url ?? `branch ${entry.branch}`}` });
-        const key = made?.key ?? /\/(\d+)\/?$/.exec(made?.url ?? "")?.[1];
-        if (key) await this.links.change(all => ({ ...all, [board.repoKey]: linkBranch(all[board.repoKey] ?? {}, entry.branch, connection.id, String(key)) }));
-        this.boardNote = key ? null : "The ticket was created, but its key is unknown. Link the branch from the list.";
-        this.loadBoardNow(cx, true);
-      } catch (error) { this.boardNote = `Could not create the ticket: ${error.message ?? error}`; }
-      finally { this.creatingFrom.delete(entry.branch); cx.notify(); }
-    });
     cx.notify();
   }
 
@@ -1482,6 +1410,8 @@ export default class PullRequest extends View {
     this.links = createLinksStore({ dir: dataDir(), read: path => readTextFile(path), write: writeTextFile });
     this.mergeOptions = { deleteBranch: true, moveDone: true, removeWorktree: false };
     this.ticketItem = null;
+    this.ticketDetails = null;
+    this.ticketPrLookup = null;
     this.ticketDue = 0;
     this.ticketDelay = 0;
   }
@@ -1489,6 +1419,59 @@ export default class PullRequest extends View {
   toggleMerge(name, cx) {
     this.mergeOptions[name] = !this.mergeOptions[name];
     cx.notify();
+  }
+
+  loadTicketDetails(cx, more = false) {
+    const selected = this.ticketItem?.selected;
+    const details = this.ticketDetails ?? { ticket: null, comments: null, next: null, visited: new Set() };
+    if (!selected || details.loading || (more && !details.next)) return;
+    const here = location(), after = more ? details.next : null;
+    this.ticketDetails = details;
+    details.loading = true;
+    details.error = null;
+    cx.spawn(async cx => {
+      try {
+        await this.configReady;
+        const connection = this.config.connections.find(c => c.id === selected.conn);
+        const source = this.sourceFor(connection, { cwd: here.cwd, on: here.on });
+        if (!source) throw new Error("The tracker connection is unavailable.");
+        const page = await source.details(selected.key, after);
+        if (!page.ticket) throw new Error("The tracker did not return the ticket.");
+        if (page.next && details.visited.has(page.next)) throw new Error("The tracker returned a repeated comment page.");
+        details.visited.add(after);
+        details.ticket = page.ticket;
+        const existing = more ? details.comments : [];
+        const seen = new Set(existing?.map(comment => comment.id));
+        details.comments = page.comments && [...(existing ?? []), ...page.comments.filter(comment => !seen.has(comment.id))];
+        details.next = page.next;
+      } catch (error) { details.error = String(error.message ?? error); }
+      finally {
+        details.loading = false;
+        if (this.ticketDetails === details) cx.notify();
+      }
+    });
+    cx.notify();
+  }
+
+  findTicketPullRequest(branch, here, cx) {
+    const repoKey = this.ticketRepoKey;
+    const repo = this.config.repos[repoKey];
+    if (repo?.host === "none" || this.ticketPrLookup?.branch === branch) return;
+    const lookup = this.ticketPrLookup = { branch, loading: true };
+    cx.spawn(async cx => {
+      try {
+        const opts = { cwd: here.cwd, on: here.on };
+        const remotes = await exec("git", ["remote", "-v"], { ...opts, timeout: 15000 });
+        if (remotes.code !== 0) throw new Error("Could not read the repository's remotes.");
+        if (this.ticketPrLookup !== lookup) return;
+        const match = matchHost(parseRemotes(remotes.stdout), repo, this.config.connections);
+        lookup.pr = match ? await this.hosts[match.host.kind].branchPr(opts, branch) : null;
+      } catch (error) { lookup.error = cleanText(error.message ?? error).slice(0, 300); }
+      finally {
+        lookup.loading = false;
+        if (this.ticketPrLookup === lookup) cx.notify();
+      }
+    });
   }
 
   // The panel follows shared("tickets.selected")[repoKey], which the board sets; the PR is read in the ticket's own worktree.
@@ -1513,6 +1496,8 @@ export default class PullRequest extends View {
           this.ticketRepoKey = key;
           this.current = null;
           this.ticketItem = null;
+          this.ticketDetails = null;
+          this.ticketPrLookup = null;
           this.ticketDue = 0;
           this.ticketNote = null;
           this.menu = null;
@@ -1525,27 +1510,39 @@ export default class PullRequest extends View {
     const selected = shared("tickets.selected")?.[this.ticketRepoKey];
     const entry = selected ? shared("tickets.data")?.[this.ticketRepoKey]?.entries?.find(item => item.conn === selected.conn && item.key === selected.key) : null;
     const changed = this.ticketItem?.selected?.key !== selected?.key || this.ticketItem?.selected?.conn !== selected?.conn;
+    const branchChanged = this.ticketItem?.entry?.branch !== entry?.branch;
     this.ticketItem = selected ? { selected, entry, merged: entry?.pr?.state === "MERGED" } : null;
-    if (changed) { this.current = null; this.ticketDue = 0; this.menu = null; this.mergeConfirmation = null; this.actionNote = null; this.ticketNote = null; }
+    if (changed) this.ticketDetails = null;
+    if (changed || branchChanged) { this.current = null; this.ticketPrLookup = null; this.ticketDue = 0; this.menu = null; this.mergeConfirmation = null; this.actionNote = null; this.ticketNote = null; }
+    if (selected && !this.ticketDetails) this.loadTicketDetails(cx);
     // Several repositories can have a space on a branch of this name: the one whose repository matches is used.
     const candidates = entry?.branch ? spaces().filter(item => item.branch === entry.branch && item.folder) : [];
     const known = candidates.find(item => item.id === this.ticketSpace);
     const ordered = known ? [known, ...candidates.filter(item => item !== known)] : candidates;
     this.ticketSpace = ordered[0]?.id ?? null;
-    if (!ordered.length) { this.current = null; return; }
+    if (!ordered.length) {
+      this.current = null;
+      if (entry?.branch && !entry.pr) this.findTicketPullRequest(entry.branch, here, cx);
+      return;
+    }
     if (this.ticketLoading || Date.now() < this.ticketDue) return;
     this.ticketLoading = true;
+    const ticketRepoKey = this.ticketRepoKey;
+    const stillSelected = () => ticketRepoKey === this.ticketRepoKey && this.ticketItem?.selected.conn === selected.conn &&
+      this.ticketItem?.selected.key === selected.key && this.ticketItem?.entry?.branch === entry.branch;
     cx.spawn(async cx => {
       try {
         let loc, value, loadComments, foreign = 0;
         for (const space of ordered) {
           loc = { cwd: space.folder, on: space.machine ?? null, space: space.id, branch: entry.branch };
           ({ loadComments, ...value } = await this.read(loc));
+          if (!stillSelected()) return;
           if (!value.commonDir || repoKeyOf(loc.on, value.commonDir) === this.ticketRepoKey) { this.ticketSpace = space.id; break; }
           foreign++;
           value = null;
         }
         if (value?.kind === "pr" && loadComments) Object.assign(value, await loadComments());
+        if (!stillSelected()) return;
         if (value) value.ticket = { key: entry.key, title: entry.title, url: entry.url };
         if (!value) {
           this.current = null;
@@ -1563,9 +1560,9 @@ export default class PullRequest extends View {
           this.ticketDue = Date.now() + nextPoll(value);
           if (value.kind === "pr" && this.here()) await this.logs(item, value, cx);
         }
-      } catch (error) { this.ticketNote = String(error.message ?? error); this.ticketDue = Date.now() + POLL_FALLBACK; }
-      this.ticketLoading = false;
-      cx.notify();
+      } catch (error) {
+        if (stillSelected()) { this.ticketNote = String(error.message ?? error); this.ticketDue = Date.now() + POLL_FALLBACK; }
+      } finally { this.ticketLoading = false; cx.notify(); }
     });
   }
 

@@ -257,6 +257,7 @@ test("the active tab close target isolates mouse events from selection and reord
   native.tabs = [
     { id: "one", name: "One", named: true, active: true },
     { id: "two", name: "Two", named: true },
+    { id: "integrations", name: "Integrations", named: true },
   ];
   try {
     const header = tabs.render();
@@ -286,5 +287,10 @@ test("the active tab close target isolates mouse events from selection and reord
     other.mouseDown(event, { stop_propagation() {} });
     active.mouseUp(event);
     assert.deepEqual(native.calls.slice(1), [["tab.move", { id: "two", index: 1 }]]);
+
+    const closeIntegrations = find(header, "close-integrations");
+    assert.equal(closeIntegrations.tip, "Close Integrations");
+    closeIntegrations.click(event, { stop_propagation() {} });
+    assert.deepEqual(native.calls.slice(2), [["tab.close", { id: "integrations" }]]);
   } finally { delete native.tabs; }
 });
