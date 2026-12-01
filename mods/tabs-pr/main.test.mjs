@@ -9,8 +9,15 @@ function element() {
   const data = { nodes };
   const methods = {
     id: value => { data.id = value; },
+    size: value => { data.pixels = value; },
+    bg: value => { data.background = value; },
+    text_color: value => { data.color = value; },
+    hover: apply => { data.hoverStyle = apply(element()); },
+    tooltip: value => { data.tip = value; },
     child: value => { nodes.push(value); },
     children: values => { nodes.push(...values); },
+    on_mouse_down: (button, handler) => { if (button === "left") data.mouseDown = handler; },
+    on_mouse_up: (button, handler) => { if (button === "left") data.mouseUp = handler; },
     on_click: click => { data.click = click; },
     when: (enabled, apply) => { if (enabled) apply(node); },
   };
@@ -22,6 +29,8 @@ function element() {
   });
   return node;
 }
+
+const palette = { selected: "selected", raised: "raised", chrome: "chrome", hover: "hover", foreground: "#d4d4d4", muted: "#969696" };
 
 // Load the real tab view with a stand-in for Herdr's native imports.
 const mocks = {
@@ -38,7 +47,7 @@ const mocks = {
     run: (cmd, args) => native.calls.push([cmd, args]),
     openOverlay: () => {},
     settings: () => ({}),
-    theme: () => ({}),
+    theme: () => palette,
     window: () => null,
   },
 };
@@ -211,5 +220,71 @@ test("the Tickets button opens the board in its own tab, or goes to the one alre
   try {
     find(tabs.render(), "open-tickets").click();
     assert.deepEqual(native.calls, [["tab.select", { id: "t7" }]]);
+  } finally { delete native.tabs; }
+});
+
+test("the Tickets button keeps its selected fill on hover when the second Tickets tab is active", () => {
+  const { tabs } = setup("{}");
+  native.tabs = [
+    { id: "shell", name: "shell" },
+    { id: "first", name: "Tickets", named: true },
+    { id: "second", name: "Tickets", named: true, active: true },
+  ];
+  try {
+    const header = tabs.render();
+    const tickets = find(header, "open-tickets");
+    assert.equal(tickets.background, palette.selected);
+    assert.equal(tickets.color, "#d4d4d4e6");
+    assert.equal(tickets.hoverStyle.background, palette.selected);
+    assert.equal(tickets.hoverStyle.color, palette.foreground);
+    assert.equal(find(header, "tab-second").hoverStyle.background, palette.raised);
+    assert.equal(find(header, "tab-second").color, "#d4d4d4e6");
+    assert.equal(find(header, "tab-title-second").tip, "Tickets");
+    tickets.click();
+    assert.deepEqual(native.calls, [["tab.select", { id: "first" }]]);
+
+    native.tabs[2].active = false;
+    native.tabs[0].active = true;
+    const inactive = find(tabs.render(), "open-tickets");
+    assert.equal(inactive.background, palette.chrome);
+    assert.equal(inactive.color, palette.muted);
+    assert.equal(inactive.hoverStyle.background, palette.hover);
+  } finally { delete native.tabs; }
+});
+
+test("the active tab close target isolates mouse events from selection and reorder", () => {
+  const { tabs } = setup("{}");
+  native.tabs = [
+    { id: "one", name: "One", named: true, active: true },
+    { id: "two", name: "Two", named: true },
+  ];
+  try {
+    const header = tabs.render();
+    const active = find(header, "tab-one");
+    const other = find(header, "tab-two");
+    const close = find(active, "close-one");
+    assert.equal(close.pixels, 26);
+    assert.equal(close.nodes[0].pixels, 12);
+    assert.equal(find(other, "close-two"), undefined);
+    const event = { click_count: 1 };
+    function closeEvent(method) {
+      let stopped = false;
+      close[method](event, { stop_propagation() { stopped = true; } });
+      assert.equal(stopped, true, method);
+    }
+
+    closeEvent("mouseDown");
+    closeEvent("mouseUp");
+    assert.deepEqual(native.calls, []);
+    closeEvent("click");
+    assert.deepEqual(native.calls, [["tab.close", { id: "one" }]]);
+
+    other.mouseDown(event, { stop_propagation() {} });
+    closeEvent("mouseUp");
+    assert.equal(tabs.pressed, null);
+    assert.equal(native.calls.length, 1);
+    other.mouseDown(event, { stop_propagation() {} });
+    active.mouseUp(event);
+    assert.deepEqual(native.calls.slice(1), [["tab.move", { id: "two", index: 1 }]]);
   } finally { delete native.tabs; }
 });

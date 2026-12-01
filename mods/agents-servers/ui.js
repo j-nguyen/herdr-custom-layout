@@ -9,6 +9,7 @@ import { badgeTone } from "./pr.mjs";
 // `h`: the row's height; the elbows meet its middle. Each level costs GUIDE_W + GUIDE_GAP px.
 const GUIDE_W = 8;
 const GUIDE_GAP = 3;
+export const GUIDE_STEP = GUIDE_W + GUIDE_GAP;
 export function guides(marks, t, h = 28) {
   const mid = h / 2;
   return marks.map((m) => {
@@ -56,11 +57,16 @@ export function agentIcon(p, size, color) {
     : image(path).w(size).h(size).flex_none();
 }
 
-// The agent's logo in a tile, with a dot in the corner for its state.
+export function agentLogo(p, t, size = 20) {
+  return h_flex().size(size).flex_none().rounded(5).bg(t.raised).items_center().justify_center()
+    .child(agentIcon(p, size - 6, t.foreground));
+}
+
+// Jump keeps the corner dot for the agent's state.
 export function agentTile(p, t, status, size = 20) {
   const color = status === "blocked" ? t.blocked : status === "working" ? t.working : status === "done" ? t.done : t.idle ?? t.dim;
   return div().relative().size(size).flex_none()
-    .child(h_flex().size(size).rounded(5).bg(t.raised).items_center().justify_center().child(agentIcon(p, size - 6, t.foreground)))
+    .child(agentLogo(p, t, size))
     // No ring around the dot: a ring in one color looks wrong on a hovered or selected row.
     .child(div().absolute().right(-2).bottom(-2).size(9).rounded(5).bg(color));
 }

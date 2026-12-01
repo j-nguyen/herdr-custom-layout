@@ -10,7 +10,7 @@ import { SpaceGit, badge, gitTail } from "./spaces.js";
 import { buildTree, filterTree, agentOrder, summary, showsServers } from "./tree.js";
 import { Jump } from "./jump.js";
 import { Removals, RemoveDialog, RemovalPopup, removalTail, waiting } from "./removal.js";
-import { slot, treeRow, branch, carry, tile, agentTile, pullRequestPill } from "./ui.js";
+import { GUIDE_STEP, slot, treeRow, branch, carry, tile, agentLogo, pullRequestPill } from "./ui.js";
 import { commandSpace, createBackgroundReader, noticeFor, PullRequestPoll, statusFor } from "./pr.mjs";
 
 function find(node, id) {
@@ -23,7 +23,12 @@ function find(node, id) {
 }
 
 // The sidebar's rail goes by its width, not a flag: dragging its edge narrows it too.
-const narrow = () => (find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
+const sidebarWidth = () => find(layout(), "sidebar")?.size?.px ?? Infinity;
+const narrow = () => sidebarWidth() < 160;
+
+const STATUS_WIDTH = 230;
+const statusFits = (width, marks) => width >= STATUS_WIDTH + GUIDE_STEP * Math.max(0, marks.length - 2);
+const agentGuides = (width, marks) => width < STATUS_WIDTH && marks.length > 2 ? [marks[0], marks.at(-1)] : marks;
 
 // To the rail (on macOS wide enough for the traffic lights), or back to the width it had.
 function toggleSidebar() {
@@ -56,6 +61,7 @@ function title(tab, l) {
   return (tab.name === prog || !tab.named) && telling ? live : tab.name;
 }
 const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
+const STATUS_LABEL = { working: "Working", blocked: "Needs you", done: "Done", idle: "Idle" };
 // A sub-agent without a pane isn't in agents(): its raw word, error counting as
 // blocked. It's never done: it reports to its parent, and the parent's done is the news.
 const kidStatus = (k, listed) => {
@@ -312,7 +318,7 @@ export default class Agents extends View {
 
   iconButton(t, id, tip, onClick, child) {
     return h_flex().id(id).size(24).flex_none().items_center().justify_center().rounded(5)
-      .text_size(14).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .text_color(t.foreground).cursor_pointer().hover((s) => s.bg(t.hover))
       .tooltip(tip).on_click(onClick).child(child);
   }
 
@@ -324,28 +330,31 @@ export default class Agents extends View {
       .child(this.iconButton(t, "sb-refresh", "Scan servers and git again", (_e, cx) => {
         this.servers.scan(cx);
         this.sp.refreshNow(cx);
-      }, "↻"))
+      }, svg("mods/agents-servers/refresh.svg").size(14)))
       .child(this.iconButton(t, "sb-more", `More${autotitleOn() ? " · naming tabs after agents" : ""}`,
-        () => openOverlay({ mod: "agents-servers", kind: "popup", width: 220, height: 56, props: { moreMenu: true } }), "⋯"));
+        () => openOverlay({ mod: "agents-servers", kind: "popup", width: 220, height: 56, props: { moreMenu: true } }),
+        svg("mods/agents-servers/overflow.svg").size(14)));
   }
 
   // All / Needs you / Agents / Servers: what the tree shows, as equal segments with counts.
   chips(t, counts) {
+    const selectedText = /^#[\da-f]{6}$/i.test(t.foreground) ? t.foreground + "e6" : t.foreground;
     return v_flex().px(10).pb(8).flex_none().border_b(1).border_color(t.border)
       .child(h_flex().h(26).p(2).gap(2).rounded(7).bg(t.raised).items_center()
         .children(FILTERS.map((f) => {
           const on = this.filter === f.id;
           const n = counts[f.id];
           const alarm = f.id === "needs" && n > 0;
-          return h_flex().id(`chip-${f.id}`).flex_1().min_w(0).h_full().gap(5).items_center().justify_center().rounded(5).cursor_pointer()
-            .text_size(11.5).text_color(alarm ? t.blocked : on ? t.foreground : t.muted)
+          return h_flex().id(`chip-${f.id}`).flex_1().min_w(0).h_full().items_center().justify_center().rounded(5).cursor_pointer()
+            .text_size(11.5).text_color(alarm ? t.blocked : on ? selectedText : t.muted)
             .when(on, (el) => el.bg(t.selected))
-            .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
+            .hover((s) => on ? s.bg(t.selected).text_color(t.foreground) : s.bg(t.hover))
             .tooltip(f.label)
             .on_click((_e, cx) => this.setFilter(f.id, cx))
-            .when(Boolean(f.icon), (el) => el.child(svg(`mods/agents-servers/${f.icon}.svg`).size(12).flex_none()))
-            .when(!f.icon, (el) => el.child(f.label))
-            .child(div().text_size(11).text_color(alarm ? t.blocked : t.dim).child(String(n)));
+            .child(h_flex().gap(5).items_center()
+              .when(n === 0, (el) => el.opacity(0.55))
+              .child(f.icon ? svg(`mods/agents-servers/${f.icon}.svg`).size(12).flex_none() : f.label)
+              .child(div().text_size(11).child(String(n))));
         })));
   }
 
@@ -400,12 +409,14 @@ export default class Agents extends View {
   }
 
   // `prefix`: the marks of the agent row above it (its own level included, so its lines run past it).
-  subRow(t, s, shown, prefix) {
+  subRow(t, s, shown, prefix, width) {
     const k = s.t;
     const st = kidStatus(k, this.listed);
     const on = k.address === shown;
+    const name = k.name || k.template || k.program?.name || k.address;
     // One blank level puts the lines under the parent's tile.
-    const marks = [...prefix, " ", ...s.lines.map((l) => l || " ")];
+    const marks = agentGuides(width, [...prefix, " ", ...s.lines.map((l) => l || " ")]);
+    const labeled = statusFits(width, marks);
     return treeRow(t, marks, ROW, slot(marks, ROW)
       .id(`sub-${k.address}`)
       .text_size(12.5)
@@ -413,24 +424,26 @@ export default class Agents extends View {
       .when(on, (el) => el.bg(t.raised).border_color(t.accent))
       .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
       .on_click(() => (this.listed.has(k.address) ? run("pane.focus", { terminal: k.address }) : this.peek(k.address)))
-      .child(h_flex().flex_1().min_w(0).gap(8).items_center()
-        .child(agentTile(k.program, t, st))
-        .child(div().flex_1().truncate().text_color(on ? t.foreground : t.muted).child(k.name || k.template || k.program?.name || k.address))
-        .child(this.status(t, { status: st }))));
+      .child(h_flex().flex_1().min_w(0).gap(labeled ? 8 : 5).items_center()
+        .child(agentLogo(k.program, t))
+        .child(div().id(`sub-title-${k.address}`).flex_1().min_w(0).truncate().text_color(on ? t.foreground : t.muted).tooltip(name).child(name))
+        .child(this.status(t, k.address, st, labeled))));
   }
 
-  status(t, a) {
-    const color = t[a.status] ?? t.dim;
-    if (a.status === "working") return svg("mods/agents-servers/loader.svg").size(12).mx(1).flex_none().text_color(t.working).spin(900);
-    if (a.status === "blocked") {
-      return h_flex().flex_none().px(6).h(18).gap(3).rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).items_center()
-        .child(svg("mods/agents-servers/alert.svg").size(11).flex_none())
-        .child("Needs you");
-    }
-    // Idle: a ring; done: a check.
-    if (a.status === "idle") return div().size(7).mx(3).flex_none().rounded(4).border(1.5).border_color(t.idle ?? t.dim);
-    if (a.status === "done") return svg("mods/agents-servers/check.svg").size(12).mx(1).flex_none().text_color(color);
-    return div().size(7).mx(3).flex_none().rounded(4).bg(t.dim + "00");
+  status(t, id, status, labeled) {
+    const label = STATUS_LABEL[status];
+    if (!label) return div().w(12).flex_none();
+    const color = t[status] ?? t.dim;
+    const icon = { working: "loader", blocked: "alert", done: "check" }[status];
+    const symbol = icon ? svg(`mods/agents-servers/${icon}.svg`).size(12).flex_none()
+      .when(status === "working", (el) => el.spin(900))
+      : div().size(7).flex_none().rounded(4).border(1.5).border_color(color);
+    return h_flex().id(`agent-status-${id}`).flex_none().h(18).gap(3).items_center().justify_center().text_color(color)
+      .when(labeled, (el) => el.px(5).rounded(5).bg(status === "blocked" ? color + "26" : t.raised)
+        .text_size(10.5).font_semibold())
+      .when(!labeled, (el) => el.w(12).tooltip(label))
+      .child(symbol)
+      .when(labeled, (el) => el.child(label));
   }
 
   // A branch's header ("Agents 2", "Servers 3", "Pinned"); it folds the branch. Folded, it says
@@ -453,7 +466,8 @@ export default class Agents extends View {
     if (props()?.moreMenu) return this.moreMenu(t);
     if (this.dialog) return this.dialog.render(cx);
     if (this.jump) return this.jump.render(t, cx);
-    const collapsed = narrow();
+    const width = sidebarWidth();
+    const collapsed = width < 160;
     // Worktree removals (shared jobs): start the ones nobody runs, from here and not from a timer.
     if (!checking()) this.removals.ensure(cx);
     const jobs = this.removals.jobs();
@@ -546,7 +560,9 @@ export default class Agents extends View {
     // An agent: its row, and under it (unless folded) its sub-agents. `marks`: the row's place in the
     // tree; `inside`: the marks its sub-agents' lines start from. A pinned agent is `full`: it
     // has no space above it, so its row says which.
-    const agentRows = (a, marks, inside, full) => {
+    const agentRows = (a, guides, inside, full) => {
+      const marks = agentGuides(width, guides);
+      const labeled = statusFits(width, marks);
       const subs = collapsed ? [] : subsOf.get(a.address);
       const more = detail.get(a.address);
       // An agent on another machine (`vps/t7`) says which.
@@ -573,6 +589,8 @@ export default class Agents extends View {
         .child(svg(`mods/workspace-chrome/${isPinned ? "pin-off" : "pin"}.svg`).size(13));
       // Under a space the space goes without saying; an automatic tab number says nothing.
       const name = full ? a.space_name || label(a) : more ?? (/^\d+$/.test(label(a)) ? a.program?.name || label(a) : label(a));
+      const subtitle = full && more ? `· ${more}` : null;
+      const titleTip = subtitle ? `${name} ${subtitle}` : name;
       const row = treeRow(t, marks, ROW, slot(marks, ROW)
         .id(`ag-${a.address}`)
         .border(1).border_color("#00000000")
@@ -585,22 +603,23 @@ export default class Agents extends View {
           cx.notify();
         })
         .on_click(() => run("pane.focus", { pane: a.pane }))
-        .child(h_flex().flex_1().min_w(0).gap(8).items_center()
-          .child(div().id(`agent-fold-${a.address}`)
+        .child(h_flex().flex_1().min_w(0).gap(labeled ? 8 : 5).items_center()
+          .child(div().id(`agent-fold-${a.address}`).flex_none()
             .when(subs.length > 0, el => el.on_click((_e, cx) => {
               cx.stop_propagation();
               this.toggleFolded(a.address, cx);
-            })).child(agentTile(a.program, t, a.status)))
+            })).child(agentLogo(a.program, t)))
           .child(h_flex().flex_1().min_w(0).gap(5).items_center()
-            .child(div().min_w(0).max_w(full && more ? 120 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(name))
-            .when(full && Boolean(more), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`· ${more}`))))
-          .when(Boolean(machine), el => el.child(div().text_size(10).text_color(t.dim).child(machine)))
+            .child(div().id(`agent-title-${a.address}`).min_w(0).max_w(subtitle ? 120 : 200).truncate()
+              .text_color(idle ? t.muted : t.foreground).tooltip(titleTip).child(name))
+            .when(labeled && Boolean(subtitle), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(subtitle))))
+          .when(labeled && Boolean(machine), el => el.child(div().text_size(10).text_color(t.dim).child(machine)))
           .when(subs.length > 0, el => el.child(fold(a, subs)))
           .when(this.hovered === a.address, el => el.child(pin))
-          .when(this.hovered !== a.address && Boolean(when), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))))
-          .child(this.status(t, a))));
+          .when(labeled && this.hovered !== a.address && Boolean(when), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))))
+          .child(this.status(t, a.address, a.status, labeled))));
       if (this.folded.has(a.address)) return [row];
-      return [row, ...subs.map((s) => this.subRow(t, s, shown, inside))];
+      return [row, ...subs.map((s) => this.subRow(t, s, shown, inside, width))];
     };
 
     // What hangs under one worktree (or a space with one checkout, or none): its agents, then its

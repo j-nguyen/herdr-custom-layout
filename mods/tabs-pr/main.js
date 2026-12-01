@@ -29,6 +29,7 @@ function label(tab, lead) {
 
 const panelId = (id) => id === "changes" ? "pull-request" : id;
 const restorablePanel = (id) => panelId(id) === "pull-request" ? null : id;
+const isTickets = (tab) => tab?.name === "Tickets";
 
 function savedPanels(raw) {
   try {
@@ -124,13 +125,17 @@ export default class Tabs extends View {
     const space = spaces().find(p => p.active);
     const shown = space?.tabs ?? [];
     const active = shown.findIndex(tab => tab.active);
-    const selected = shown[active]?.id;
+    const activeTab = shown[active];
+    const selected = activeTab?.id;
     if (selected !== this.selected || active !== this.selectedIndex) {
       this.selected = selected;
       this.selectedIndex = active;
       if (active >= 0) this.scroll.scroll_to_item(active);
     }
     const stop = (_e, cx) => cx.stop_propagation();
+    const stopClose = (e, cx) => { stop(e, cx); this.pressed = null; };
+    const selectedText = /^#[\da-f]{6}$/i.test(t.foreground) ? t.foreground + "e6" : t.foreground;
+    const hoverFill = (on, fill) => s => s.bg(on ? fill : t.hover).text_color(t.foreground);
     const button = (id, label, action) => div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
       .on_mouse_down("left", stop).on_click(action).child(label);
     const item = (c, i) => {
@@ -140,8 +145,8 @@ export default class Tabs extends View {
       return h_flex().id(`tab-${c.id}`).h(29).px(10).gap(7).rounded(7).items_center().flex_none().text_size(12.8)
         // A rename or status dot on this or an earlier tab can push the active one out.
         .when(i <= active, el => el.on_size_change((_size, cx) => { this.scroll.scroll_to_item(active); cx.notify(); }))
-        .border(1).border_color(c.active ? t.border : t.chrome).bg(c.active ? t.raised : t.chrome).text_color(c.active ? t.foreground : t.muted)
-        .hover(s => s.bg(t.hover))
+        .border(1).border_color(c.active ? t.border : t.chrome).bg(c.active ? t.raised : t.chrome).text_color(c.active ? selectedText : t.muted)
+        .hover(hoverFill(c.active, t.raised))
         .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.pressed = i; if (e.click_count === 2) run("tab.rename", { id: c.id }); })
         .on_mouse_up("left", () => {
           const from = this.pressed; this.pressed = null;
@@ -150,10 +155,14 @@ export default class Tabs extends View {
         })
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
         .when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))
-        .child(div().max_w(170).truncate().child(c.zoomed ? `${name} Z` : name))
+        .child(div().id(`tab-title-${c.id}`).max_w(170).truncate().tooltip(name).child(c.zoomed ? `${name} Z` : name))
         .when(c.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
         .when(c.status === "blocked" || c.status === "done", el => el.child(div().size(6).rounded(3).bg(t[c.status])))
-        .when(c.active, el => el.child(div().id(`close-${c.id}`).text_color(t.dim).on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(12))));
+        .when(c.active, el => el.child(h_flex().id(`close-${c.id}`).size(26).flex_none().items_center().justify_center().rounded(6)
+          .text_color(t.muted).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+          .on_mouse_down("left", stopClose).on_mouse_up("left", stopClose)
+          .on_click((e, cx) => { stopClose(e, cx); run("tab.close", { id: c.id }); })
+          .child(svg("mods/pane/close.svg").size(12))));
     };
     const root = layout(), sidebar = find(root, "sidebar"), w = window();
     // Old saved rails and a dragged-narrow sidebar can be smaller than the window buttons.
@@ -167,8 +176,8 @@ export default class Tabs extends View {
     const panelButton = (id, label, icon) => {
       const on = panel && !panel.hidden && body?.active === id;
       return h_flex().id(`panel-${id}`).h(26).px(8).gap(5).flex_none().items_center().rounded(6)
-        .text_size(12).bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted)
-        .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
+        .text_size(12).bg(on ? t.selected : t.chrome).text_color(on ? selectedText : t.muted)
+        .hover(hoverFill(on, t.selected)).on_mouse_down("left", stop)
         .on_click(() => {
           if (this.migratingPanels) this.space = space?.id;
           if (on) run("layout.hide", { id: "panel" });
@@ -176,10 +185,12 @@ export default class Tabs extends View {
         }).child(svg(icon).size(14)).child(label);
     };
     // Tickets is a board in a tab of its own: open it, or go to the one that is already open.
+    const ticketsActive = isTickets(activeTab);
     const ticketsButton = () => h_flex().id("open-tickets").h(26).px(8).gap(5).flex_none().items_center().rounded(6)
-      .text_size(12).bg(t.chrome).text_color(t.muted).hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
+      .text_size(12).bg(ticketsActive ? t.selected : t.chrome).text_color(ticketsActive ? selectedText : t.muted)
+      .hover(hoverFill(ticketsActive, t.selected)).on_mouse_down("left", stop)
       .on_click(() => {
-        const open = (space?.tabs ?? []).find(tab => tab.name === "Tickets");
+        const open = shown.find(isTickets);
         if (open) run("tab.select", { id: open.id });
         else run("tab.new", { name: "Tickets", mod: "pull-request", props: { view: "board" } });
       }).child(svg("mods/tabs-pr/tickets.svg").size(14)).child("Tickets");
