@@ -68,7 +68,7 @@ const FILTERS = [
   { id: "needs", label: "Needs you", icon: "alert" },
   { id: "agents", label: "Agents", icon: "bot" },
   { id: "servers", label: "Servers", icon: "server" },
-  { id: "prs", label: "PRs" },
+  { id: "prs", label: "Pull requests", icon: "pull-request" },
 ];
 const EMPTY = {
   needs: "Nothing needs you.",
@@ -409,8 +409,9 @@ export default class Agents extends View {
     return treeRow(t, marks, ROW, slot(marks, ROW)
       .id(`sub-${k.address}`)
       .text_size(12.5)
-      .when(on, (el) => el.bg(t.raised))
-      .hover((s) => s.bg(t.hover))
+      .border(1).border_color("#00000000")
+      .when(on, (el) => el.bg(t.raised).border_color(t.accent))
+      .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
       .on_click(() => (this.listed.has(k.address) ? run("pane.focus", { terminal: k.address }) : this.peek(k.address)))
       .child(h_flex().flex_1().min_w(0).gap(8).items_center()
         .child(agentTile(k.program, t, st))
@@ -574,9 +575,10 @@ export default class Agents extends View {
       const name = full ? a.space_name || label(a) : more ?? (/^\d+$/.test(label(a)) ? a.program?.name || label(a) : label(a));
       const row = treeRow(t, marks, ROW, slot(marks, ROW)
         .id(`ag-${a.address}`)
-        .when(a.focused, (el) => el.bg(t.selected))
+        .border(1).border_color("#00000000")
+        .when(a.focused, (el) => el.bg(t.raised).border_color(t.accent))
         .cursor_pointer()
-        .hover((s) => s.bg(t.hover))
+        .when(!a.focused, (el) => el.hover((s) => s.bg(t.hover)))
         .on_hover((on, cx) => {
           if (on) this.hovered = a.address;
           else if (this.hovered === a.address) this.hovered = null;
