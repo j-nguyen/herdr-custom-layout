@@ -60,6 +60,35 @@ To open Jump with a key, add it to `global` in `~/.config/herdr-app/keys.json`, 
 
 Herdr doesn't notice changes inside a symlinked mod folder, so after a `git pull` restart Herdr (or make the links again) to load the new version.
 
+### Dark themes
+
+Install the dark theme collection, then choose a theme in Herdr's theme picker:
+
+```sh
+mkdir -p ~/.config/herdr-app/themes
+cp themes/*.json ~/.config/herdr-app/themes/
+herdr-app do app.theme --name ayu-dark-command
+```
+
+The theme choice stays with the current layout. Switch back with Herdr's theme picker.
+
+These are Herdr adaptations with custom panel colors, not official ports.
+
+| Theme name | Background | Character |
+| --- | --- | --- |
+| `ayu-dark-command` | `#0b0e14` | Near-black blue with amber accents |
+| `ayu-midnight-command` | `#06080c` | Even darker Ayu-inspired variant |
+| `tokyo-midnight-command` | `#0b0c12` | Near-black navy with blue and lavender |
+| `github-dark-command` | `#0d1117` | Cool charcoal with clear blue accents |
+| `kanagawa-black-command` | `#0d0c0c` | Warm black with muted earthy colors |
+| `carbon-black-command` | `#090909` | Neutral black with soft ice-blue accents |
+| `tokyo-night-command` | `#1a1b26` | Original, lighter navy variant |
+
+Palette references: [Ayu](https://github.com/ayu-theme/ayu-colors),
+[Tokyo Night](https://github.com/folke/tokyonight.nvim),
+[GitHub Dark](https://github.com/projekt0n/github-nvim-theme), and
+[Kanagawa](https://github.com/rebelot/kanagawa.nvim). Carbon Black is a custom palette.
+
 ### Your own layout
 
 In a layout of your own, replace the spaces and agents blocks with one `agents-servers` block, and point the status bar at these mods:
