@@ -1,7 +1,7 @@
 // A lazy file browser for the focused pane's repo, with find, bounded read-only previews and one-step open in an editor.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, Input, InputState, ScrollHandle } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, openOverlay, shared, setShared, run, notify, home } from "herdr";
+import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, openOverlay, shared, setShared, run, notify, home, layout } from "herdr";
 import { matchSegments, rankPaths } from "./search.mjs";
 
 function location() {
@@ -385,7 +385,10 @@ export default class Files extends View {
     const editor = this.canOpen() ? this.lastEditor() : null;
     const where = (this.cwd ?? "").replace(/\\/g, "/"), rel = this.isGit && this.root && where.startsWith(`${this.root}/`) ? where.slice(this.root.length + 1) : "";
     const title = this.root ? `${base(this.root)}${this.branch ? ` · ${this.branch}` : ""}` : "";
-    return v_flex().id("files").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13).track_focus(this.handle)
+    const work = layout()?.children?.find(child => child.id === "work");
+    const joined = work?.children?.find(child => child.id === "work-body")?.children?.some(child => child.id === "sheet");
+    return v_flex().id("files").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13).track_focus(this.handle)
+      .when(!joined, el => el.rounded(10).border_1().border_color(t.border))
       .on_mouse_down("left", () => this.handle.focus())
       .on_key_down((e, cx) => {
         const ctrl = e.modifiers.control || e.modifiers.platform;

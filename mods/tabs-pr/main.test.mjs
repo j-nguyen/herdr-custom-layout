@@ -8,7 +8,9 @@ function element() {
   const nodes = [];
   const data = { nodes };
   const methods = {
+    border_b: value => { data.bottomBorder = value; },
     id: value => { data.id = value; },
+    max_w: value => { data.maxWidth = value; },
     size: value => { data.pixels = value; },
     bg: value => { data.background = value; },
     text_color: value => { data.color = value; },
@@ -19,6 +21,7 @@ function element() {
     on_mouse_down: (button, handler) => { if (button === "left") data.mouseDown = handler; },
     on_mouse_up: (button, handler) => { if (button === "left") data.mouseUp = handler; },
     on_click: click => { data.click = click; },
+    on_size_change: handler => { data.resize = handler; },
     when: (enabled, apply) => { if (enabled) apply(node); },
   };
   const node = new Proxy(data, {
@@ -30,12 +33,12 @@ function element() {
   return node;
 }
 
-const palette = { selected: "selected", raised: "raised", chrome: "chrome", hover: "hover", foreground: "#d4d4d4", muted: "#969696" };
+const palette = { selected: "selected", background: "background", raised: "raised", chrome: "chrome", hover: "hover", foreground: "#d4d4d4", muted: "#969696" };
 
 // Load the real tab view with a stand-in for Herdr's native imports.
 const mocks = {
-  "gpui-kit": { View: class {}, div: element, svg: element, image: element },
-  "gpui-base": { h_flex: element, ScrollHandle: { new: () => ({ scroll_to_item() {} }) } },
+  "gpui-kit": { View: class {}, div: element, svg: path => Object.assign(element(), { path }), image: element },
+  "gpui-base": { h_flex: element, Scrollbar: { horizontal: element }, ScrollHandle: { new: () => ({ scroll_to_item() {} }) } },
   herdr: {
     appHome: () => "/app",
     checking: () => false,
@@ -43,12 +46,12 @@ const mocks = {
     layout: () => native.layout,
     shared: key => native.shared[key],
     spaces: () => [{ id: native.space, active: true, ...native.tabs ? { tabs: native.tabs } : {} }],
-    panes: () => [],
+    panes: () => native.panes,
     run: (cmd, args) => native.calls.push([cmd, args]),
-    openOverlay: () => {},
+    openOverlay: args => native.overlays.push(args),
     settings: () => ({}),
     theme: () => palette,
-    window: () => null,
+    window: () => native.window,
   },
 };
 const mockKey = Symbol.for("tabs-pr test: native modules");
@@ -77,8 +80,12 @@ function find(node, id) {
 function setup(saved = null, read = () => null) {
   native.layout = JSON.parse(readFileSync(new URL("../../layouts/main-custom.json", import.meta.url)));
   native.space = "worktree";
+  native.tabs = [];
+  native.panes = [];
+  native.window = null;
   native.shared = {};
   native.calls = [];
+  native.overlays = [];
   native.read = read;
   globalThis.localStorage = {
     getItem: () => saved,
@@ -93,6 +100,10 @@ function setup(saved = null, read = () => null) {
 const select = child => ["layout.select", { stack: "panel-body", child }];
 const show = ["layout.show", { id: "panel" }];
 const hide = ["layout.hide", { id: "panel" }];
+
+function useJoinedLayout() {
+  native.layout = JSON.parse(readFileSync(new URL("../../layouts/main-custom-joined.json", import.meta.url)));
+}
 
 test("the custom header keeps Files and toggles Pull Requests in the panel stack", () => {
   const { tabs } = setup("{}");
@@ -120,6 +131,101 @@ test("saved Pull Requests and Changes selections stay closed when entering a spa
   native.space = "other";
   tabs.render();
   assert.deepEqual(native.calls, [select("files"), show]);
+});
+
+test("the sheet marker opts into a flush active tab that keeps its visible fill on hover", () => {
+  const { tabs } = setup("{}");
+  native.tabs = [{ id: "work", active: true, named: true, name: "A long worktree tab name" }];
+  native.panes = [{ tab: "work", program_background: "#ffffff" }];
+  const original = tabs.render();
+  assert.equal(original.bottomBorder, 1);
+  assert.equal(find(original, "tab-work").background, palette.raised);
+
+  useJoinedLayout();
+  const joined = tabs.render();
+  assert.equal(Object.hasOwn(joined, "bottomBorder"), false);
+  const active = find(joined, "tab-work");
+  assert.equal(active.background, "#ffffff");
+  assert.equal(active.color, "#000000");
+  assert.equal(active.hoverStyle.background, "#ffffff");
+  assert.deepEqual(find(joined, "tab-slot-work").nodes.slice(1).map(foot => [foot.path, foot.color]), [
+    ["mods/sheet-tabs/foot-left.svg", "#ffffff"],
+    ["mods/sheet-tabs/foot-right.svg", "#ffffff"],
+  ]);
+
+  native.panes.push({ tab: "work", program_background: "#000000" });
+  const split = find(tabs.render(), "tab-work");
+  assert.equal(split.background, palette.background);
+  assert.equal(split.hoverStyle.background, palette.background);
+  native.panes[1].zoomed = true;
+  const zoomed = find(tabs.render(), "tab-work");
+  assert.equal(zoomed.background, "#000000");
+  assert.equal(zoomed.color, "#ffffff");
+});
+
+test("a narrow joined row shrinks the active tab and keeps every tool reachable", () => {
+  const { tabs } = setup("{}");
+  useJoinedLayout();
+  native.tabs = [{ id: "work", active: true, named: true, name: "A long worktree tab name" }];
+  native.window = { platform: "windows", buttons: true };
+  const normal = tabs.render();
+  assert.ok(find(normal, "panel-files").nodes.includes("Files"));
+  normal.resize({ width: 325 }, { notify() {} });
+  find(normal, "tab-scroll").resize({ width: 70 }, { notify() {} });
+  const compact = tabs.render();
+  assert.equal(find(compact, "tab-work").maxWidth, 70);
+  assert.equal(find(compact, "tab-work").tip, "A long worktree tab name");
+  for (const [id, label] of [
+    ["panel-files", "Files"], ["panel-pull-request", "Pull Requests"], ["open-tickets", "Tickets"], ["panel-automations", "Automations"],
+  ]) {
+    const button = find(compact, id);
+    assert.equal(button.tip, label);
+    assert.equal(button.nodes.length, 1);
+    assert.match(button.nodes[0].path, /\.svg$/);
+    button.click();
+  }
+  for (const id of ["tab-new", "minimize", "maximize", "close-window"]) {
+    const button = find(compact, id);
+    assert.ok(button.tip);
+    button.click();
+  }
+  assert.deepEqual(native.calls, [
+    select("files"), show,
+    select("pull-request"), show,
+    ["tab.new", { name: "Tickets", mod: "pull-request", props: { view: "board" } }],
+    select("automations"), show,
+    ["window.minimize", undefined], ["window.maximize", undefined], ["window.close", undefined],
+  ]);
+  assert.equal(native.overlays[0].mod, "new-menu");
+});
+
+test("Files choices carry across layouts and spaces while Pull Requests stays on request", () => {
+  const { tabs, stored } = setup(JSON.stringify({ worktree: "files", other: null }));
+  tabs.render();
+  assert.deepEqual(native.calls, [select("files"), show]);
+
+  const restored = setup(JSON.stringify(stored())).tabs;
+  useJoinedLayout();
+  restored.render();
+  assert.deepEqual(native.calls, [select("files"), show]);
+  find(native.layout, "panel").hidden = false;
+  restored.render();
+  native.space = "other";
+  restored.render();
+  assert.deepEqual(native.calls.at(-1), hide);
+  find(native.layout, "panel").hidden = true;
+  find(restored.render(), "panel-pull-request").click();
+  find(native.layout, "panel-body").active = "pull-request";
+  find(native.layout, "panel").hidden = false;
+  restored.render();
+  native.space = "worktree";
+  restored.render();
+  assert.deepEqual(native.calls.slice(-2), [select("files"), show]);
+  find(native.layout, "panel-body").active = "files";
+  restored.render();
+  native.space = "other";
+  restored.render();
+  assert.deepEqual(native.calls.at(-1), hide);
 });
 
 test("Pull Requests closes on a space switch and opens again on request", () => {

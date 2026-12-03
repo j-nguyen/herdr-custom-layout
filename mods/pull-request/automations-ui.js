@@ -1,7 +1,7 @@
 // The Automations panel: a list of cards, a detail with run history, and an inline editor. Draws and calls methods only.
 import { div } from "gpui-kit";
 import { Editor, Input, h_flex, v_flex } from "gpui-base";
-import { button, card, copy, label, pill, relativeTime } from "./ui.js";
+import { button, card, copy, label, panelFrame, pill, relativeTime } from "./ui.js";
 
 const RUN_TONE = { ok: "done", sent: "done", started: "done", failed: "blocked", lost: "blocked", timeout: "blocked", skipped: "muted" };
 const field = (t, view, id, value, apply, placeholder) => {
@@ -83,7 +83,7 @@ export function drawAutomations(view, t) {
   const status = view.sharedStatus();
   const stale = !status?.at || Date.now() - status.at > 120000;
   const selected = view.autoList.find(item => item.id === view.autoSel);
-  return v_flex().id("automations").size_full().min_h(0).min_w(0).rounded(9).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground)
+  return panelFrame("automations", t)
     .child(h_flex().h(38).flex_none().px(12).gap(6).items_center().border_b(1).border_color(t.border)
       .child(copy("Automations", t, 13, "foreground").font_semibold()).child(div().flex_1())
       .child(button(t, "auto-new", "＋ New", (_e, cx) => view.newAuto(cx), { primary: true })))

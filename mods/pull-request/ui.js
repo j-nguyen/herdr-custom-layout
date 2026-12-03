@@ -1,5 +1,6 @@
 import { div, image, svg } from "gpui-kit";
 import { Editor, h_flex, TextView, v_flex } from "gpui-base";
+import { layout } from "herdr";
 import { isBot, mergeAction, reviewFeedback } from "./actions.mjs";
 import { cleanText, summary } from "./data.mjs";
 
@@ -40,6 +41,13 @@ const count = (n, term) => `${number(n)} ${term}${n === 1 ? "" : "s"}`;
 export const pill = (t, text, tone) => div().flex_none().px(6).py(2).rounded(4).bg(t[tone] + "26").text_size(10).text_color(t[tone]).font_semibold().child(text);
 export const card = (t) => v_flex().min_w(0).flex_none().gap(5).p(9).rounded(7).border_1().border_color(t.border).bg(t.raised);
 export const label = (t, title) => copy(title, t, 11, "muted").font_semibold();
+
+export function panelFrame(id, t) {
+  const work = layout()?.children?.find(child => child.id === "work");
+  const joined = work?.children?.find(child => child.id === "work-body")?.children?.some(child => child.id === "sheet");
+  return v_flex().id(id).size_full().min_h(0).min_w(0).overflow_hidden().bg(t.background).text_color(t.foreground)
+    .when(!joined, el => el.rounded(9).border_1().border_color(t.border));
+}
 
 export function button(t, id, title, action, { primary = false, enabled = true, full = false, icon = null, hint = null } = {}) {
   const el = h_flex().id(id).h(full ? 30 : 23).px(8).gap(5).min_w(0).items_center().justify_center().rounded(5).flex_none()
@@ -321,7 +329,7 @@ export function draw(view, t, item, cached) {
   const body = data?.kind === "pr" ? prBody(view, t, data, Boolean(stale || item.loading))
     : data?.kind === "empty" ? emptyBody(view, t, data) : data?.kind === "default" ? defaultBody(view, t, data) : null;
   const content = body ?? (!issue ? copy(`Loading ${w.noun}…`, t, 12).p(12) : null);
-  return v_flex().id("pull-request").size_full().min_h(0).min_w(0).rounded(9).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground)
+  return panelFrame("pull-request", t)
     .child(h_flex().h(38).flex_none().px(12).gap(6).items_center().border_b(1).border_color(t.border)
       .child(copy(w.Noun, t, 13, "foreground").font_semibold())
       .when(Boolean(prNumber), el => el.child(copy(`${w.ref}${prNumber}`, t, 11, "dim")))

@@ -2,7 +2,7 @@
 import { div } from "gpui-kit";
 import { h_flex, Scrollbar, TextView, v_flex } from "gpui-base";
 import { mergeAction, reviewFeedback } from "./actions.mjs";
-import { STATE, button, card, checkResult, copy, label, mergeBanner, mergeControls, pill, relativeTime, words } from "./ui.js";
+import { STATE, button, card, checkResult, copy, label, mergeBanner, mergeControls, panelFrame, pill, relativeTime, words } from "./ui.js";
 import { summary } from "./data.mjs";
 
 const toggle = (t, id, text, on, action) => button(t, id, `${on ? "☑" : "☐"} ${text}`, action);
@@ -73,7 +73,7 @@ export function drawTicket(view, t) {
   const title = trackerTicket?.title ?? entry?.title ?? selected?.key;
   const url = trackerTicket?.url ?? entry?.url;
   const scrollId = selected ? `ticket-scroll-${selected.conn}-${selected.key}` : "ticket-scroll";
-  return v_flex().id("ticket").size_full().min_h(0).min_w(0).rounded(9).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground)
+  return panelFrame("ticket", t)
     .child(h_flex().h(38).flex_none().px(12).gap(6).items_center().border_b(1).border_color(t.border)
       .child(copy("Ticket", t, 13, "foreground").font_semibold())
       .when(Boolean(selected), el => el.child(copy(selected.key, t, 11, "dim")))
