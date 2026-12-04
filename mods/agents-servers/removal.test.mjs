@@ -316,20 +316,24 @@ test("risk, lock and consent helpers", async () => {
   assert.deepEqual([repo.main, repo.name, repo.linked, repo.repo], [MAIN, "main", true, REPO]);
 });
 
-test("ensure called twice starts each runnable job once", async () => {
+test("ensure schedules each runnable job once before the callbacks start", async () => {
   const jobs = { a: job({ id: "a" }), b: job({ id: "b", phase: "deleting" }), c: job({ id: "c", phase: "error" }), d: job({ id: "d", phase: "confirm" }) };
   const started = [], pending = [];
-  const runner = makeRunner({ jobs: () => jobs, spawn: (body) => pending.push(body()), start: async (j) => { started.push(j.id); } });
-  runner.ensure();
-  runner.ensure();
-  await Promise.all(pending);
+  const spawn = (body) => pending.push(body);
+  const runner = makeRunner({ jobs: () => jobs, start: async (j) => { started.push(j.id); } });
+  runner.ensure(spawn);
+  runner.ensure(spawn);
+  assert.equal(pending.length, 2);
+  await Promise.all(pending.splice(0).map((body) => body()));
   delete jobs.a; // a finished job is deleted from the shared map
   delete jobs.b;
-  runner.ensure();
+  runner.ensure(spawn);
+  assert.equal(pending.length, 0);
   assert.deepEqual(started, ["a", "b"]);
   // Finished jobs may be started again (a Retry sets the phase back).
   jobs.c = { ...jobs.c, phase: "deleting" };
-  runner.ensure();
+  runner.ensure(spawn);
+  await Promise.all(pending.map((body) => body()));
   assert.deepEqual(started, ["a", "b", "c"]);
 });
 

@@ -12,13 +12,11 @@
       "type": "column",
       "children": [
         {
-          "id": "brand",
-          "type": "block",
-          "content": {
-            "mod": "workspace-chrome"
-          },
+          "id": "window-controls",
+          "type": "row",
+          "children": [],
           "size": {
-            "px": 46
+            "px": 36
           },
           "window_drag": true
         },
@@ -26,7 +24,10 @@
           "id": "agents",
           "type": "block",
           "content": {
-            "mod": "agents-servers"
+            "mod": "agents-servers",
+            "props": {
+              "compactHeader": true
+            }
           },
           "size": {
             "weight": 1
@@ -233,6 +234,6 @@
   "titlebar": "none",
   "traffic_lights": [
     12,
-    16
+    12
   ]
 }

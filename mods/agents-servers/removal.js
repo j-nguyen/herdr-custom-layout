@@ -7,6 +7,9 @@ import { v_flex, h_flex } from "gpui-base";
 import { run, props, closeOverlay, openOverlay, theme, spaces, panes, terminals, exec, notify, shared, setShared } from "herdr";
 import { REMOVING_KEY, gitOver, lockOf, makeRunner, makeSerial, newJob, readRisk, repoOf, runRemoval, unionConsent } from "./removal.mjs";
 
+export const RUN_REMOVALS = "run-removals";
+const wakeSidebar = () => run(`agents-servers.${RUN_REMOVALS}`);
+
 // Where a space is now: its first terminal's live folder, else where it was made.
 function place(s) {
   if (!s) return null;
@@ -29,9 +32,6 @@ export class Removals {
     this.notified = new Set();
     this.runner = makeRunner({
       jobs: () => stored(),
-      spawn: (body) => this.cx.spawn(async (cx) => {
-        try { await body(cx); } finally { cx.notify(); }
-      }),
       start: (job, cx) => runRemoval(job, this.ops(cx), (next, options) => this.save(next, options)),
     });
   }
@@ -40,10 +40,15 @@ export class Removals {
     return stored();
   }
 
-  // Called from render: starts the jobs this copy isn't running (the dialog's, or those a closed copy left).
+  // Start after the current render so Herdr can finish closing or replacing views first.
   ensure(cx) {
-    this.cx = cx;
-    this.runner.ensure();
+    this.runner.ensure((body) => {
+      cx.timer.after(0, (cx) => {
+        cx.spawn(async (cx) => {
+          try { await body(cx); } finally { cx.notify(); }
+        });
+      });
+    });
   }
 
   // One synchronous read and write, so another copy's save can't fall between them.
@@ -177,6 +182,7 @@ export class RemovalPopup {
       else if (job.phase === "error") primary ? this.removals.retry(job) : this.removals.cancel(job);
     }
     this.close();
+    if (primary && job && waiting(job)) wakeSidebar();
   }
 
   render(cx) {
@@ -279,6 +285,7 @@ export class RemoveDialog {
     }, id);
     setShared(REMOVING_KEY, { ...stored(), [id]: job });
     this.close();
+    wakeSidebar();
   }
 
   render(cx) {

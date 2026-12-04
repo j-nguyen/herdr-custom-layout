@@ -27,11 +27,22 @@ function label(tab, lead) {
   return (tab.name === prog || !tab.named) && telling ? live : base;
 }
 
-function programInk(hex) {
+function luminance(hex) {
   const linear = value => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
   const [r, g, b] = [1, 3, 5].map(i => linear(parseInt(hex.slice(i, i + 2), 16) / 255));
-  const light = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function programInk(hex) {
+  const light = luminance(hex);
   return (light + 0.05) / 0.05 >= 1.05 / (light + 0.05) ? "#000000" : "#ffffff";
+}
+
+function selectionColor(fill, accent) {
+  const surface = luminance(fill);
+  const highlight = luminance(accent);
+  const contrast = (Math.max(surface, highlight) + 0.05) / (Math.min(surface, highlight) + 0.05);
+  return contrast < 3 ? programInk(fill) : accent;
 }
 
 const panelId = (id) => id === "changes" ? "pull-request" : id;
@@ -143,6 +154,7 @@ export default class Tabs extends View {
     const sheetColor = visiblePane?.program_background;
     const sheetInk = sheetColor ? programInk(sheetColor) : t.foreground;
     const activeFill = sheetColor ?? t.background;
+    const highlight = selectionColor(joined ? activeFill : t.selected, t.accent);
     // Reserve space for window controls if the sidebar is narrow or hidden.
     const lightsPadding = w?.platform === "macos" && w.titlebar === "none" && !w.fullscreen && root?.traffic_lights
       ? Math.max(10, (root.traffic_lights[0] + 64) / zoom - (sidebar?.hidden ? 0 : sidebar?.size?.px ?? 0))
@@ -175,16 +187,16 @@ export default class Tabs extends View {
       const lead = allPanes.find(p => p.tab === c.id && p.program?.agent) ?? allPanes.find(p => p.tab === c.id);
       const program = lead?.program;
       const name = label(c, lead);
-      const tabInk = c.active ? (joined ? sheetInk : selectedText) : t.muted;
+      const tabInk = c.active ? (joined ? sheetInk : t.foreground) : t.muted;
       const detailInk = joined && c.active && sheetColor ? sheetInk : t.muted;
       const squeeze = joined && c.active && tabWidth < 145;
       const tab = h_flex().id(`tab-${c.id}`).h(joined ? 35 : 29).px(squeeze ? 4 : 10).gap(squeeze ? 4 : 7)
         .items_center().flex_none().text_size(12.8).text_color(tabInk)
-        .when(!joined, el => el.rounded(7).border(1).border_color(c.active ? t.border : t.chrome)
-          .bg(c.active ? t.raised : t.chrome).hover(hoverFill(c.active, t.raised)))
+        .when(!joined, el => el.rounded(7).border(1).border_color(c.active ? highlight : t.chrome)
+          .bg(c.active ? t.selected : t.chrome).hover(hoverFill(c.active, t.selected)))
         .when(joined, el => el.rounded_t(9).bg(c.active ? activeFill : t.chrome)
           .hover(s => s.bg(c.active ? activeFill : t.hover).text_color(c.active ? tabInk : t.foreground))
-          .when(c.active, el => el.font_medium().tooltip(name)
+          .when(c.active, el => el.border_t(3).border_color(highlight).font_semibold().tooltip(name)
             .when(Number.isFinite(tabWidth), el => el.max_w(Math.max(0, tabWidth - (flares ? 18 : 0))))))
         .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.pressed = i; if (e.click_count === 2) run("tab.rename", { id: c.id }); })
         .on_mouse_up("left", () => {

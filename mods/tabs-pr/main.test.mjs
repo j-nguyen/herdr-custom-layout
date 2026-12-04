@@ -9,6 +9,8 @@ function element() {
   const data = { nodes };
   const methods = {
     border_b: value => { data.bottomBorder = value; },
+    border_t: value => { data.topBorder = value; },
+    border_color: value => { data.borderColor = value; },
     id: value => { data.id = value; },
     max_w: value => { data.maxWidth = value; },
     size: value => { data.pixels = value; },
@@ -33,7 +35,7 @@ function element() {
   return node;
 }
 
-const palette = { selected: "selected", background: "background", raised: "raised", chrome: "chrome", hover: "hover", foreground: "#d4d4d4", muted: "#969696" };
+const palette = { selected: "#3c4e68", background: "#090909", raised: "raised", chrome: "chrome", hover: "hover", accent: "#a3c7ff", foreground: "#d4d4d4", muted: "#969696" };
 
 // Load the real tab view with a stand-in for Herdr's native imports.
 const mocks = {
@@ -139,7 +141,8 @@ test("the sheet marker opts into a flush active tab that keeps its visible fill 
   native.panes = [{ tab: "work", program_background: "#ffffff" }];
   const original = tabs.render();
   assert.equal(original.bottomBorder, 1);
-  assert.equal(find(original, "tab-work").background, palette.raised);
+  assert.equal(find(original, "tab-work").background, palette.selected);
+  assert.equal(find(original, "tab-work").borderColor, palette.accent);
 
   useJoinedLayout();
   const joined = tabs.render();
@@ -147,6 +150,8 @@ test("the sheet marker opts into a flush active tab that keeps its visible fill 
   const active = find(joined, "tab-work");
   assert.equal(active.background, "#ffffff");
   assert.equal(active.color, "#000000");
+  assert.equal(active.topBorder, 3);
+  assert.equal(active.borderColor, "#000000");
   assert.equal(active.hoverStyle.background, "#ffffff");
   assert.deepEqual(find(joined, "tab-slot-work").nodes.slice(1).map(foot => [foot.path, foot.color]), [
     ["mods/sheet-tabs/foot-left.svg", "#ffffff"],
@@ -161,6 +166,30 @@ test("the sheet marker opts into a flush active tab that keeps its visible fill 
   const zoomed = find(tabs.render(), "tab-work");
   assert.equal(zoomed.background, "#000000");
   assert.equal(zoomed.color, "#ffffff");
+  assert.equal(zoomed.borderColor, palette.accent);
+});
+
+test("the joined tab highlight follows the selected tab after a click", () => {
+  const { tabs } = setup("{}");
+  useJoinedLayout();
+  native.tabs = [
+    { id: "one", name: "One", named: true, active: true },
+    { id: "two", name: "Two", named: true, active: false },
+  ];
+  const before = tabs.render();
+  assert.equal(find(before, "tab-one").borderColor, palette.accent);
+  const two = find(before, "tab-two");
+  assert.equal(Object.hasOwn(two, "topBorder"), false);
+  two.mouseDown({ click_count: 1 }, { stop_propagation() {} });
+  two.mouseUp();
+  assert.deepEqual(native.calls, [["tab.select", { id: "two" }]]);
+
+  native.tabs[0].active = false;
+  native.tabs[1].active = true;
+  const after = tabs.render();
+  assert.equal(Object.hasOwn(find(after, "tab-one"), "topBorder"), false);
+  assert.equal(find(after, "tab-two").borderColor, palette.accent);
+  assert.equal(find(after, "tab-two").hoverStyle.background, palette.background);
 });
 
 test("a narrow joined row shrinks the active tab and keeps every tool reachable", () => {
@@ -343,8 +372,8 @@ test("the Tickets button keeps its selected fill on hover when the second Ticket
     assert.equal(tickets.color, "#d4d4d4e6");
     assert.equal(tickets.hoverStyle.background, palette.selected);
     assert.equal(tickets.hoverStyle.color, palette.foreground);
-    assert.equal(find(header, "tab-second").hoverStyle.background, palette.raised);
-    assert.equal(find(header, "tab-second").color, "#d4d4d4e6");
+    assert.equal(find(header, "tab-second").hoverStyle.background, palette.selected);
+    assert.equal(find(header, "tab-second").color, palette.foreground);
     assert.equal(find(header, "tab-title-second").tip, "Tickets");
     tickets.click();
     assert.deepEqual(native.calls, [["tab.select", { id: "first" }]]);

@@ -28,13 +28,13 @@ export function makeSerial() {
   };
 }
 
-// Starts each runnable job once: `spawn(body)` runs `body(cx)`, which calls `start(job, cx)`, in the background. A job whose
-// runner threw stays marked as running (until the copy restarts), so render never loops on it.
-export function makeRunner({ jobs, spawn, start }) {
+// Schedules each runnable job once, even if the sidebar renders before it starts.
+// A job whose runner threw stays marked as running until the copy restarts.
+export function makeRunner({ jobs, start }) {
   const running = new Set();
   return {
     running,
-    ensure() {
+    ensure(spawn) {
       for (const job of Object.values(jobs() ?? {})) {
         if (running.has(job.id) || !resumePhase(job.phase)) continue;
         running.add(job.id);

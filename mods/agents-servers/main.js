@@ -9,7 +9,7 @@ import { AutoTitle, AUTOTITLE_KEY, autotitleOn } from "./autotitle.js";
 import { SpaceGit, badge, gitTail } from "./spaces.js";
 import { buildTree, filterTree, agentOrder, summary, showsServers } from "./tree.js";
 import { Jump } from "./jump.js";
-import { Removals, RemoveDialog, RemovalPopup, removalTail, waiting } from "./removal.js";
+import { RUN_REMOVALS, Removals, RemoveDialog, RemovalPopup, removalTail, waiting } from "./removal.js";
 import { GUIDE_STEP, slot, treeRow, branch, carry, tile, agentLogo, pullRequestPill } from "./ui.js";
 import { commandSpace, createBackgroundReader, noticeFor, PullRequestPoll, statusFor } from "./pr.mjs";
 
@@ -142,10 +142,15 @@ export default class Agents extends View {
     }, (row, previous, current) => this.pullRequestNotice(row, previous, current));
     // "agents-servers.jump" from a key (keys.json) or the palette (mod.json) opens Jump.
     if (!checking()) {
+      this.removals.ensure(cx);
       cx.timer.every(2000, (cx) => this.pollPullRequests(cx));
       cx.spawn(async (cx) => {
         for (;;) {
           const c = await nextCommand();
+          if (c === RUN_REMOVALS) {
+            this.removals.ensure(cx);
+            continue;
+          }
           if (c === "jump") this.openJump();
           if (c === "pr") this.openPullRequest(null, cx);
           const id = commandSpace(c);
@@ -324,6 +329,7 @@ export default class Agents extends View {
 
   // "Spaces", then new space, scan again (servers and git) and the menu.
   header(t) {
+    const compactHeader = Boolean(props()?.compactHeader);
     return h_flex().h(34).pl(16).pr(8).gap(2).flex_none().items_center()
       .child(div().flex_1().text_size(11.5).text_color(t.dim).child("Spaces"))
       .child(this.iconButton(t, "sb-new", "New space", () => run("space.new"), svg("mods/workspace-chrome/plus.svg").size(14)))
@@ -332,7 +338,7 @@ export default class Agents extends View {
         this.sp.refreshNow(cx);
       }, svg("mods/agents-servers/refresh.svg").size(14)))
       .child(this.iconButton(t, "sb-more", `More${autotitleOn() ? " · naming tabs after agents" : ""}`,
-        () => openOverlay({ mod: "agents-servers", kind: "popup", width: 220, height: 56, props: { moreMenu: true } }),
+        () => openOverlay({ mod: "agents-servers", kind: "popup", width: 220, height: compactHeader ? 112 : 56, props: { moreMenu: true, compactHeader } }),
         svg("mods/agents-servers/overflow.svg").size(14)));
   }
 
@@ -368,27 +374,20 @@ export default class Agents extends View {
   }
 
   moreMenu(t) {
-    return v_flex()
-      .w_full()
-      .p(5)
-      .bg(t.popover)
-      .text_size(12.8)
-      .child(h_flex()
-        .id("autotitle")
-        .h(31)
-        .px(8)
-        .gap(9)
-        .rounded(7)
-        .items_center()
-        .text_color(t.foreground)
-        .hover((el) => el.bg(t.hover))
+    const item = (id, icon, label, action) => h_flex().id(id).h(31).px(8).gap(9).rounded(7).items_center()
+      .text_color(t.foreground).cursor_pointer().hover((el) => el.bg(t.hover))
+      .on_click(() => {
+        closeOverlay(props().overlay);
+        action();
+      })
+      .child(svg(`mods/workspace-chrome/${icon}.svg`).size(14).flex_none().text_color(t.muted))
+      .child(div().flex_1().child(label));
+    return v_flex().w_full().p(5).bg(t.popover).text_size(12.8)
+      .when(Boolean(props()?.compactHeader), (el) => el
+        .child(item("sidebar-search", "search", "Search", () => run("mod.open", { name: "picker" })))
+        .child(item("sidebar-collapse", "sidebar", "Collapse sidebar", toggleSidebar)))
+      .child(item("autotitle", "terminal", "Name tabs after agents", () => setShared(AUTOTITLE_KEY, !autotitleOn()))
         .tooltip("Name each tab after what its agent is working on. Tabs you name yourself keep their name.")
-        .on_click(() => {
-          setShared(AUTOTITLE_KEY, !autotitleOn());
-          closeOverlay(props().overlay);
-        })
-        .child(svg("mods/workspace-chrome/terminal.svg").size(14).flex_none().text_color(t.muted))
-        .child(div().flex_1().child("Name tabs after agents"))
         .when(autotitleOn(), (el) => el.child(svg("mods/workspace-chrome/check.svg").size(14).flex_none().text_color(t.foreground))));
   }
 
@@ -468,7 +467,7 @@ export default class Agents extends View {
     if (this.jump) return this.jump.render(t, cx);
     const width = sidebarWidth();
     const collapsed = width < 160;
-    // Worktree removals (shared jobs): start the ones nobody runs, from here and not from a timer.
+    // Pick up jobs when the sidebar becomes visible after missing a wake command.
     if (!checking()) this.removals.ensure(cx);
     const jobs = this.removals.jobs();
     // Jobs whose row is on screen in this render: the others get a notice when they fail (D8).
