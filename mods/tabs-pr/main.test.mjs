@@ -40,7 +40,7 @@ const palette = { selected: "#3c4e68", background: "#090909", raised: "raised", 
 // Load the real tab view with a stand-in for Herdr's native imports.
 const mocks = {
   "gpui-kit": { View: class {}, div: element, svg: path => Object.assign(element(), { path }), image: element },
-  "gpui-base": { h_flex: element, Scrollbar: { horizontal: element }, ScrollHandle: { new: () => ({ scroll_to_item() {} }) } },
+  "gpui-base": { h_flex: element, v_flex: element, ScrollHandle: { new: () => ({ scroll_to_item() {} }) } },
   herdr: {
     appHome: () => "/app",
     checking: () => false,
@@ -51,6 +51,8 @@ const mocks = {
     panes: () => native.panes,
     run: (cmd, args) => native.calls.push([cmd, args]),
     openOverlay: args => native.overlays.push(args),
+    closeOverlay: () => {},
+    props: () => native.props ?? {},
     settings: () => ({}),
     theme: () => palette,
     window: () => native.window,
@@ -383,6 +385,7 @@ test("the Tickets button keeps its selected fill on hover when the second Ticket
     const inactive = find(tabs.render(), "open-tickets");
     assert.equal(inactive.background, palette.chrome);
     assert.equal(inactive.color, palette.muted);
+    assert.equal(find(tabs.render(), "tab-second").color, palette.foreground + "c7");
     assert.equal(inactive.hoverStyle.background, palette.hover);
   } finally { delete native.tabs; }
 });
@@ -428,4 +431,39 @@ test("the active tab close target isolates mouse events from selection and reord
     closeIntegrations.click(event, { stop_propagation() {} });
     assert.deepEqual(native.calls.slice(2), [["tab.close", { id: "integrations" }]]);
   } finally { delete native.tabs; }
+});
+
+test("tabs scrolled out of view show a count on each side that lists them", () => {
+  const { tabs } = setup("{}");
+  useJoinedLayout();
+  native.tabs = ["a", "b", "c", "d", "e"].map(id => ({ id, active: id === "c", named: true, name: id.toUpperCase() }));
+  tabs.scroll = { scroll_to_item() {}, offset: () => ({ x: 110 }), viewport_size: () => ({ width: 200 }) };
+  let timer;
+  const cx = { notify() {}, timer: { after: (_ms, run) => { timer = run; return { cancel() {} }; } } };
+  const first = tabs.render(cx);
+  for (const id of ["a", "b", "c", "d", "e"]) find(first, `tab-slot-${id}`).resize({ width: 97 }, cx);
+  timer(cx);
+  const row = tabs.render(cx);
+  assert.equal(find(row, "more-left").nodes[0], "‹ 2");
+  assert.equal(find(row, "more-right").nodes[0], "2 ›");
+  find(row, "more-left").click();
+  assert.deepEqual(native.overlays.at(-1).props, { hidden: ["b", "a"] });
+  assert.equal(find(row, "tab-scroll-bar"), undefined);
+});
+
+test("a joined tab row on a dark theme frames the active tab and fills the others", () => {
+  const { tabs } = setup("{}");
+  useJoinedLayout();
+  const dark = { chrome: "#030407", background: "#06080c", hover: "#333e4e", border: "#303947" };
+  const saved = { ...palette };
+  Object.assign(palette, dark);
+  try {
+    native.tabs = [{ id: "one", active: false, named: true, name: "One" }, { id: "two", active: true, named: true, name: "Two" }];
+    const row = tabs.render();
+    const frame = find(row, "tab-frame-two");
+    assert.equal(frame.background, dark.border);
+    assert.equal(find(frame, "tab-two").background, dark.background);
+    assert.equal(find(row, "tab-one").background, "#191e27");
+    assert.equal(find(row, "tab-frame-one"), undefined);
+  } finally { Object.assign(palette, saved); }
 });
