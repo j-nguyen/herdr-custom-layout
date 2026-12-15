@@ -8,7 +8,7 @@ import { slot, treeRow, carry, branch, tile, KIND_ICON } from "./ui.js";
 
 const SCAN_MS = 4000;                 // ss + docker ps are cheap; servers come and go fast
 const LOG_TAIL_LINES = "200";
-const LOG_LABEL = "herdr.ports.logs";
+export const LOG_LABEL = "herdr.ports.logs";
 const PEEK_WAIT_MS = 3000;
 const EXIT_MISSES = 2;                // scans in a row a server must be missing before it counts as stopped
 
@@ -155,10 +155,10 @@ export class Servers {
   }
 
   // Read the host lists once per render: every host read copies the whole list into JS.
-  snapshot() {
-    this.terms = new Map(terminals().map((t) => [t.address, t]));
-    this.spaceList = spaces();
-    this.paneList = panes();
+  snapshot(all = terminals(), spaceList = spaces(), paneList = panes()) {
+    this.terms = new Map(all.map((t) => [t.address, t]));
+    this.spaceList = spaceList;
+    this.paneList = paneList;
     const tabs = new Map();
     for (const s of this.spaceList) for (const tab of s.tabs) tabs.set(tab.id, { space: s, tab });
     this.places = new Map();
@@ -391,8 +391,8 @@ export class Servers {
   // `docker compose up` terminal, else of the space whose place is its working folder. A port with no space
   // is `unassigned`; a Compose project with no space and the standalone containers are `docker`.
   // `bySpace`: space id -> { ports: [{ p, place }], projects: [{ id, label, tip, project, services }] }.
-  placed() {
-    this.snapshot();
+  placed(all, spaceList, paneList) {
+    this.snapshot(all, spaceList, paneList);
     const folders = new Map();
     for (const s of this.spaceList) {
       const folder = place(s, this.paneList);
@@ -421,11 +421,10 @@ export class Servers {
 
   // The rows of some servers (ports first, then Compose projects with their services; `loose`
   // are containers that belong to no project), under a parent whose own marks are `prefix`.
-  // `skip`: how many siblings (the worktree's agents) come before them under that parent.
-  rowsOf({ ports = [], projects = [], loose = [] }, t, prefix, skip = 0) {
-    const n = skip + ports.length + projects.length + loose.length;
+  rowsOf({ ports = [], projects = [], loose = [] }, t, prefix) {
+    const n = ports.length + projects.length + loose.length;
     const out = [];
-    let i = skip;
+    let i = 0;
     for (const m of ports) out.push(this.portRow(m.p, m.place, t, branch(prefix, i++, n)));
     for (const g of projects) {
       out.push(this.projectRow(g, t, branch(prefix, i, n)));
@@ -438,11 +437,6 @@ export class Servers {
     for (const s of loose) out.push(this.serviceRow(s, t, branch(prefix, i++, n)));
     return out;
   }
-}
-
-// How many rows a `placed()` entry starts at its own level (a Compose project is one, its services nest).
-export function serverItems(x) {
-  return (x.ports?.length ?? 0) + (x.projects?.length ?? 0) + (x.loose?.length ?? 0);
 }
 
 // Follow logs in a terminal of their own, labeled with `key` so a second click reuses the live one,
@@ -464,9 +458,4 @@ export async function openLogs(key, command, cwd, cx) {
     if (!term) throw new Error(`Terminal ${address} didn't show up`);
   }
   run("terminal.peek", { terminal: term.address });
-}
-
-// How many servers a `placed()` entry holds.
-export function serverCount(x) {
-  return (x.ports?.length ?? 0) + (x.projects ?? []).reduce((n, g) => n + g.services.length, 0) + (x.loose?.length ?? 0);
 }

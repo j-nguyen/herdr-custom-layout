@@ -64,6 +64,7 @@ export function agentLogo(p, t, size = 20) {
 
 // Jump keeps the corner dot for the agent's state.
 export function agentTile(p, t, status, size = 20) {
+  if (!status) return agentLogo(p, t, size);
   const color = status === "blocked" ? t.blocked : status === "working" ? t.working : status === "done" ? t.done : t.idle ?? t.dim;
   return div().relative().size(size).flex_none()
     .child(agentLogo(p, t, size))
