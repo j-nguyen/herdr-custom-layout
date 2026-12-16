@@ -26,9 +26,12 @@ function find(node, id) {
 const sidebarWidth = () => find(layout(), "sidebar")?.size?.px ?? Infinity;
 const narrow = () => sidebarWidth() < 160;
 
-const STATUS_WIDTH = 230;
-const statusFits = (width, marks) => width >= STATUS_WIDTH + GUIDE_STEP * Math.max(0, marks.length - 2);
-const agentGuides = (width, marks) => width < STATUS_WIDTH && marks.length > 2 ? [marks[0], marks.at(-1)] : marks;
+// Reserve room for "Needs you" and the timer even while the first report loads.
+const BADGE_WIDTH = 78;
+const ICON_WIDTH = 12;
+const LABELED_WIDTH = 260;
+const statusFits = (width, marks) => width >= LABELED_WIDTH + GUIDE_STEP * Math.max(0, marks.length - 2);
+const agentGuides = (width, marks) => width < LABELED_WIDTH && marks.length > 2 ? [marks[0], marks.at(-1)] : marks;
 
 // To the rail (on macOS wide enough for the traffic lights), or back to the width it had.
 function toggleSidebar() {
@@ -443,18 +446,19 @@ export default class Agents extends View {
 
   status(t, id, status, labeled) {
     const label = STATUS_LABEL[status];
-    if (!label) return div().w(12).flex_none();
+    const width = labeled ? BADGE_WIDTH : ICON_WIDTH;
+    if (!label) return div().w(width).flex_none();
     const color = t[status] ?? t.dim;
     const icon = { working: "loader", blocked: "alert", done: "check" }[status];
     const symbol = icon ? svg(`mods/agents-servers/${icon}.svg`).size(12).flex_none()
       .when(status === "working", (el) => el.spin(900))
       : div().size(7).flex_none().rounded(4).border(1.5).border_color(color);
-    return h_flex().id(`agent-status-${id}`).flex_none().h(18).gap(3).items_center().justify_center().text_color(color)
+    return h_flex().id(`agent-status-${id}`).w(width).flex_none().h(18).gap(3).items_center().justify_center().text_color(color)
       .when(labeled, (el) => el.px(5).rounded(5).bg(status === "blocked" ? color + "26" : t.raised)
         .text_size(10.5).font_semibold())
-      .when(!labeled, (el) => el.w(12).tooltip(label))
+      .tooltip(label)
       .child(symbol)
-      .when(labeled, (el) => el.child(label));
+      .when(labeled, (el) => el.child(div().min_w(0).truncate().child(label)));
   }
 
   terminalRow(t, { pane: p, name, location, tab }, marks) {
@@ -625,6 +629,13 @@ export default class Agents extends View {
       const name = full ? a.space_name || label(a) : more ?? (/^\d+$/.test(label(a)) ? a.program?.name || label(a) : label(a));
       const subtitle = full && more ? `· ${more}` : null;
       const titleTip = subtitle ? `${name} ${subtitle}` : name;
+      // The pin replaces the timer on hover. Neither changes the title's width.
+      const details = h_flex().id(`agent-details-${a.address}`).flex_none().items_center().justify_end()
+        .w(labeled ? BADGE_WIDTH + 30 : ICON_WIDTH + 22).gap(labeled ? 6 : 5)
+        .when(Boolean(a.status) && this.hovered === a.address, el => el.child(pin))
+        .when(labeled && this.hovered !== a.address && Boolean(when), el => el.child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(duration(now - when))))
+        .when(Boolean(a.status), el => el.child(this.status(t, a.address, a.status, labeled)))
+        .when(!a.status && labeled, el => el.child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(`Tab ${a.tab_index}`)));
       const row = treeRow(t, marks, ROW, slot(marks, ROW)
         .id(`ag-${a.address}`)
         .border(1).border_color("#00000000")
@@ -647,12 +658,9 @@ export default class Agents extends View {
             .child(div().id(`agent-title-${a.address}`).min_w(0).max_w(subtitle ? 120 : 200).truncate()
               .text_color(idle ? t.muted : t.foreground).tooltip(titleTip).child(name))
             .when(labeled && Boolean(subtitle), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(subtitle))))
-          .when(labeled && Boolean(machine), el => el.child(div().text_size(10).text_color(t.dim).child(machine)))
+          .when(labeled && Boolean(machine), el => el.child(div().min_w(0).max_w(60).truncate().tooltip(machine).text_size(10).text_color(t.dim).child(machine)))
           .when(subs.length > 0, el => el.child(fold(a, subs)))
-          .when(Boolean(a.status) && this.hovered === a.address, el => el.child(pin))
-          .when(labeled && this.hovered !== a.address && Boolean(when), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))))
-          .when(Boolean(a.status), el => el.child(this.status(t, a.address, a.status, labeled)))
-          .when(!a.status && labeled, el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(`Tab ${a.tab_index}`)))));
+          .child(details)));
       if (this.folded.has(a.address)) return [row];
       return [row, ...subs.map((s) => this.subRow(t, s, shown, inside, width))];
     };
@@ -875,12 +883,15 @@ export default class Agents extends View {
 
     if (!checking()) this.removals.notices(jobs, drawn, cx);
 
-    const root = v_flex().size_full().min_h(0).bg(t.chrome).border_t(1).border_color(t.border).text_size(13);
+    const root = v_flex().size_full().min_w(0).min_h(0).overflow_hidden().bg(t.chrome).border_t(1).border_color(t.border).text_size(13);
     if (!collapsed) root.child(this.header(t)).child(this.chips(t, counts, width));
-    return root.child(v_flex().id("ag-list").flex_1().min_h(0).px(collapsed ? 0 : 8).pb(collapsed ? 0 : 14)
-      .overflow_y_scrollbar().mode("always").track_scroll(this.scroll)
-      // A block above growing, or the window resizing, shrinks this list and can push the active space out.
-      .on_size_change((_size, cx) => { if (this.activeTotal >= 0) { this.scroll.scroll_to_item(this.activeTotal); cx.notify(); } })
+    return root.child(v_flex().id("ag-list").flex_1().w_full().min_w(0).min_h(0).px(collapsed ? 0 : 8).pb(collapsed ? 0 : 14)
+      .overflow_x_hidden().overflow_y_scrollbar().mode("always").track_scroll(this.scroll)
+      .on_size_change(({ height }, cx) => {
+        if (height === this.listHeight) return;
+        this.listHeight = height;
+        if (this.activeTotal >= 0) { this.scroll.scroll_to_item(this.activeTotal); cx.notify(); }
+      })
       .on_mouse_up("left", (_e, cx) => { this.sp.pressed = null; cx.notify(); })
       .children(items))
       .when(collapsed, (el) => el.child(this.railControls(t)));
