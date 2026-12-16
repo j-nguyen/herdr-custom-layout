@@ -190,6 +190,8 @@ The visible panel checks every minute, or every 15 seconds during a running chec
 
 ## Automatic task titles
 
+The first agent in pane order names the tab. This works for Cursor and other agents Herdr recognizes even if they never report a status. The agent's `task.title` label takes priority over its terminal title. Tabs you name yourself keep your name.
+
 The primary agent can publish a title from its Herdr terminal when `HC_TERMINAL_ID` is set. Update the label when work changes and leave it in place when the task finishes.
 
 ```sh
@@ -222,7 +224,7 @@ Before installing, know that these mods:
 - This computer only: spaces on other machines don't show their servers yet.
 - GitHub Copilot usage isn't supported yet.
 - The right-click menu and opening review comments in a local editor work on macOS and Linux, for spaces on this computer only.
-- Tab names come from the terminal title, so an agent that sets none (or only its own name) leaves its tab numbered.
+- A new tab stays numbered until its agent provides a task label or a meaningful terminal title.
 
 ## License
 

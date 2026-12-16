@@ -39,7 +39,7 @@ export function sidebarAgents(reported, panes, spaces, programs) {
           rows.push({
             address: p.terminal, pane: p.pane, focused: p.focused, program: program ?? p.program,
             space: space.id, space_name: space.name, tab: tab.id, tab_index: tab.index,
-            title: paneName(p, tab), status: null,
+            title: p.title, pane_name: p.name, status: null,
           });
         }
       }

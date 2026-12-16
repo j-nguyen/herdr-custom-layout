@@ -215,6 +215,20 @@ test("known programs use their own icons before a status arrives", () => {
   }
 });
 
+test("Cursor shows its topic in the sidebar and Jump without reporting a status", () => {
+  const { sidebar, render, text } = setup();
+  const program = { key: "cursor", name: "Cursor", agent: false };
+  sidebar.agentPrograms.set(program.key, program);
+  state.panes[1].program = program;
+  state.panes[1].title = "Draft email docs";
+  render();
+  assert.deepEqual(text("ag-t2"), ["Draft email docs", "Tab 1"]);
+  assert.equal(sidebar.last.label({ address: "t2" }), "Draft email docs");
+  state.panes[1].name = "My split";
+  render();
+  assert.deepEqual(text("ag-t2"), ["My split", "Tab 1"]);
+});
+
 test("the first report updates one row and returning to a shell clears the agent icon", () => {
   const { sidebar, render, ids, icon, text } = setup();
   const pi = { key: "pi", name: "Pi", icon: "icons/pi.svg", tint: true, agent: true };

@@ -1,4 +1,5 @@
-import { agents, spaces, terminals, run, shared } from "herdr";
+import { agents, panes, spaces, terminals, run, shared } from "herdr";
+import { sidebarAgents } from "./tree.js";
 
 // Names each tab from its agent's task label or terminal topic. Clearing a
 // manual name hands the tab back to automatic naming.
@@ -19,22 +20,26 @@ function taskTitle(terminal) {
   const label = terminal?.labels?.["task.title"];
   if (typeof label !== "string") return null;
   const text = label.trim().replace(/\s+/g, " ");
-  return text ? shorten(text) : null;
+  return text || null;
 }
 
 // The agent's title as a tab name, or null when it says nothing about the work:
 // empty, a folder, user@host, or just the program's name.
-function topic(a) {
+export function agentTopic(a) {
   const raw = (a.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, "").trim();
   if (!raw || /^[~/]|^[A-Za-z]:\\/.test(raw) || raw.includes("@")) return null;
   const words = raw.toLowerCase();
   const prog = a.program;
-  if ([prog?.name, prog?.key, a.app].some((n) => n && n.toLowerCase() === words)) return null;
+  if ([prog?.name, prog?.key, prog?.run?.[0], a.app, a.address].some((n) => n && n.toLowerCase() === words)) return null;
   if (/^(claude|claude code|codex|opencode|gemini|amp|copilot|cursor agent)$/.test(words)) return null;
-  return shorten(raw);
+  return raw;
 }
 
 export class AutoTitle {
+  constructor(programs) {
+    this.programs = programs;
+  }
+
   start(cx) {
     this.given = Object.create(null);
     try {
@@ -55,7 +60,8 @@ export class AutoTitle {
 
   check() {
     if (!autotitleOn()) return;
-    const tabs = new Map(spaces().flatMap((s) => s.tabs).map((tab) => [tab.id, tab]));
+    const spaceList = spaces();
+    const tabs = new Map(spaceList.flatMap((s) => s.tabs).map((tab) => [tab.id, tab]));
     let dirty = false;
     // A tab can be absent while its machine loads. Revoke ownership only when
     // a visible tab has a different manual name.
@@ -68,13 +74,16 @@ export class AutoTitle {
     }
     const byAddress = new Map(terminals().map(terminal => [terminal.address, terminal]));
     const done = new Set();
-    for (const a of agents()) {          // pane order: a tab's first agent names it
+    // Some harnesses set a terminal title without sending an agent status.
+    for (const a of sidebarAgents(agents(), panes(), spaceList, this.programs)) {
       if (done.has(a.tab)) continue;
       done.add(a.tab);
       const tab = tabs.get(a.tab);
       if (!tab || (tab.named && tab.name !== this.given[a.tab])) continue;
-      const name = taskTitle(byAddress.get(a.address)) ?? topic(a);
-      if (!name || (tab.named && tab.name === name)) continue;
+      const title = taskTitle(byAddress.get(a.address)) ?? agentTopic(a);
+      if (!title) continue;
+      const name = shorten(title);
+      if (tab.named && tab.name === name) continue;
       try { run("tab.rename", { id: a.tab, name }); }
       catch { continue; }
       this.given[a.tab] = name;

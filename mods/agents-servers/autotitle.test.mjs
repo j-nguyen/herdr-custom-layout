@@ -7,7 +7,7 @@ const host = Symbol.for("autotitle.test.host");
 const hooks = registerHooks({
   resolve(specifier, context, next) {
     if (specifier !== "herdr") return next(specifier, context);
-    const source = ["agents", "spaces", "terminals", "run", "shared"]
+    const source = ["agents", "panes", "spaces", "terminals", "run", "shared"]
       .map(name => `export const ${name} = (...args) => globalThis[Symbol.for("autotitle.test.host")].${name}(...args);`)
       .join("\n");
     return { url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true };
@@ -24,6 +24,7 @@ function fixture(options = {}) {
   const state = {
     tabs: [{ id: "tab", named: false, name: "1" }],
     agents: [{ tab: "tab", address: "t1", title: "✳ Terminal topic" }],
+    panes: [], programs: new Map(),
     terminals: [{ address: "t1", labels: { "task.title": "Fix login redirect" } }],
     attempts: [], writes: [], ...options,
   };
@@ -42,6 +43,7 @@ function fixture(options = {}) {
   };
   globalThis[host] = {
     agents: () => state.agents,
+    panes: () => state.panes,
     spaces: () => state.tabs.length ? [{ tabs: state.tabs }] : [],
     terminals: () => state.terminals,
     shared: key => { assert.equal(key, AUTOTITLE_KEY); return state.enabled; },
@@ -53,12 +55,66 @@ function fixture(options = {}) {
       return null;
     },
   };
-  state.start = () => new AutoTitle().start({ timer: {
+  state.start = () => new AutoTitle(state.programs).start({ timer: {
     every(ms, callback) { assert.equal(ms, 3000); state.check = callback; },
   } });
   state.start();
   return state;
 }
+
+test("known harnesses follow the live pane title without a status report", () => {
+  for (const [key, name] of [["cursor", "Cursor"], ["antigravity", "Antigravity"], ["pi", "Pi"], ["custom", "My Agent"]]) {
+    const program = { key, name, agent: false };
+    const pane = { tab: "tab", terminal: "t1", program, title: "Draft email docs" };
+    const state = fixture({ agents: [], panes: [pane], terminals: [] });
+    assert.deepEqual(state.attempts, []);
+    state.programs.set(key, program);
+    state.check();
+    assert.equal(state.tabs[0].name, "Draft email docs");
+    pane.title = "Review the email docs";
+    state.check();
+    assert.equal(state.tabs[0].name, "Review the email docs");
+    state.tabs[0].name = "My manual name";
+    pane.title = "Another topic";
+    state.check();
+    assert.equal(state.tabs[0].name, "My manual name");
+  }
+});
+
+test("an unreported first agent keeps precedence over a reporting agent in another split", () => {
+  const state = fixture({
+    panes: [
+      { tab: "tab", terminal: "shell", program: { shell: true }, title: "Unrelated shell" },
+      { tab: "tab", terminal: "remote/t1", program: { name: "Cursor" }, title: "Cursor topic" },
+      { tab: "tab", terminal: "t2" },
+    ],
+    programs: new Map([["Cursor", { key: "cursor", name: "Cursor" }]]),
+    agents: [{ tab: "tab", address: "t2", title: "Second topic" }],
+    terminals: [
+      { address: "t1", labels: { "task.title": "Local task" } },
+      { address: "remote/t1", labels: { "task.title": "Remote task" } },
+    ],
+  });
+  assert.deepEqual(state.writes, [{ tab: "Remote task" }]);
+  state.terminals.pop();
+  state.check();
+  assert.equal(state.tabs[0].name, "Cursor topic");
+});
+
+test("only a current agent can claim a tab and generic names do not become titles", () => {
+  const pane = { tab: "tab", terminal: "t1", program: { name: "Tool", agent: true }, title: "Tool" };
+  const state = fixture({ agents: [], panes: [pane], terminals: [] });
+  assert.deepEqual(state.attempts, []);
+  pane.title = "Build the dashboard";
+  state.check();
+  assert.equal(state.tabs[0].name, "Build the dashboard");
+  pane.program = { shell: true, name: "zsh" };
+  pane.app = "cursor";
+  state.programs.set("cursor", { key: "cursor", name: "Cursor" });
+  state.terminals.push({ address: "t1", labels: { "task.title": "Stale task" } });
+  state.check();
+  assert.equal(state.attempts.length, 1);
+});
 
 test("retains ownership when the app starts before spaces load and when tabs later disappear", () => {
   const state = fixture({ saved: '{"tab":"Old task"}', tabs: [] });

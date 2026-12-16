@@ -5,7 +5,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { agents, knownAgents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, nextCommand, checking, exec, notify } from "herdr";
 import { Servers, LOG_LABEL, serverKind, processLabel } from "./servers.js";
-import { AutoTitle, AUTOTITLE_KEY, autotitleOn } from "./autotitle.js";
+import { AutoTitle, AUTOTITLE_KEY, agentTopic, autotitleOn } from "./autotitle.js";
 import { SpaceGit, badge, gitTail } from "./spaces.js";
 import { sidebarAgents, buildTree, filterTree, agentOrder, summary, serverCount, showsAgents, showsServers } from "./tree.js";
 import { Jump } from "./jump.js";
@@ -42,27 +42,6 @@ function toggleSidebar() {
   run("layout.resize", { id: "sidebar", px: narrow() ? (shared("sidebar.width") ?? 268) : window()?.platform === "macos" ? 76 : 44 });
 }
 
-const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}]+/u, "").trim();
-
-function leadPanes(all) {
-  const leads = new Map();
-  for (const p of all) {
-    if (!p.terminal) continue;
-    const current = leads.get(p.tab);
-    // First agent, else first focused terminal, else first terminal in the tab.
-    if (!current || (!current.program?.agent && (p.program?.agent || (!current.focused && p.focused)))) leads.set(p.tab, p);
-  }
-  return leads;
-}
-
-function title(tab, l) {
-  const prog = l?.program?.name;
-  const live = clean(l?.title);
-  // clean() would strip a path's leading ~ or /: test the title with only its status glyph gone.
-  const path = /^[~/]|^[A-Za-z]:\\/.test((l?.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
-  const telling = live && live !== prog && !path && !live.includes("@") && live.toLowerCase() !== l?.program?.key;
-  return (tab.name === prog || !tab.named) && telling ? live : tab.name;
-}
 const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
 const STATUS_LABEL = { working: "Working", blocked: "Needs you", done: "Done", idle: "Idle" };
 // A sub-agent without a pane isn't in agents(): its raw word, error counting as
@@ -141,7 +120,7 @@ export default class Agents extends View {
     this.removals = new Removals();
     this.servers = new Servers();
     this.servers.start(cx);
-    this.autotitle = new AutoTitle();
+    this.autotitle = new AutoTitle(this.agentPrograms);
     this.autotitle.start(cx);
     this.pr = new PullRequestPoll(createBackgroundReader(exec), (key, value) => {
       const status = shared("pr.status") ?? {};
@@ -155,6 +134,7 @@ export default class Agents extends View {
             this.agentPrograms.set(program.key, program);
             this.agentPrograms.set(program.name, program);
           }
+          this.autotitle.check();
           cx.notify();
         } catch { /* The pane still supplies its own program. */ }
       });
@@ -552,13 +532,13 @@ export default class Agents extends View {
     // A row reads "space · detail": the detail is a tab someone named or the
     // agent's own title, never an automatic tab number unless two rows would
     // otherwise read the same.
-    const leads = leadPanes(paneList);
     const tabs = new Map(spaceList.flatMap(s => s.tabs).map(tab => [tab.id, tab]));
     const labels = new Map(list.map(a => {
-      if (!a.status) return [a.address, a.title];
       const tab = tabs.get(a.tab);
       const many = tabCounts.get(a.tab) > 1;
-      return [a.address, tab ? title(many ? { ...tab, named: false } : tab, many ? a : leads.get(a.tab)) : (a.title || a.program?.name || "")];
+      if (!a.status && a.pane_name) return [a.address, a.pane_name];
+      if (tab?.named && !many && (a.status || tab.panes === 1)) return [a.address, tab.name];
+      return [a.address, agentTopic(a) || (a.status && tab?.name) || a.program?.name || "Terminal"];
     }));
     const label = (a) => labels.get(a.address);
     // What Jump lists when it opens.
