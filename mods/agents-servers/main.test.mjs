@@ -7,6 +7,7 @@ function element(icon = null) {
   const data = { nodes: [], icon, style: {} };
   const actions = {
     id: id => { data.key = id; },
+    text_size: size => { data.style.textSize = size; },
     w: width => { data.style.width = width; },
     min_w: width => { data.style.minWidth = width; },
     overflow_x_hidden: () => { data.style.clipX = true; },
@@ -109,6 +110,29 @@ function setup() {
   const ids = pattern => rows.map(node => node.key).filter(id => pattern.test(id));
   return { sidebar, render, row, text, icon, click, ids };
 }
+
+test("sidebar labels share one size and details stay smaller", () => {
+  const { render, click } = setup();
+  state.agents[0].space_name = "Repo";
+  state.helpers.push({ address: "child", parent: "t1", name: "Helper", state: "live" });
+  click("grp-servers-repo");
+
+  const sizes = new Map();
+  function collect(node, size) {
+    if (typeof node === "string") {
+      sizes.set(node, [...(sizes.get(node) ?? []), size]);
+      return;
+    }
+    for (const child of node.nodes) collect(child, node.style.textSize ?? size);
+  }
+  collect(render());
+  for (const label of ["Repo", "· Build", "Helper", "main", "feat", "zsh", "Server logs", ":3000"]) {
+    assert.ok(sizes.has(label), label);
+    for (const size of sizes.get(label)) assert.equal(size, 12, label);
+  }
+  assert.deepEqual(sizes.get("Tab 1 · 1"), [11]);
+  assert.deepEqual(sizes.get("Idle"), [10.5]);
+});
 
 test("agent titles keep the same space through loading, status changes and hover", () => {
   const { sidebar, render, row, text } = setup();

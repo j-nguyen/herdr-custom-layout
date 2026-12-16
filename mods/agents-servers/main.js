@@ -413,7 +413,6 @@ export default class Agents extends View {
     const labeled = statusFits(width, marks);
     return treeRow(t, marks, ROW, slot(marks, ROW)
       .id(`sub-${k.address}`)
-      .text_size(12.5)
       .border(1).border_color("#00000000")
       .when(on, (el) => el.bg(t.raised).border_color(t.accent))
       .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
@@ -458,7 +457,7 @@ export default class Agents extends View {
     return treeRow(t, marks, 24, slot(marks, 24).id(`grp-${id}`).rounded(6)
       .cursor_pointer().hover((s) => s.bg(t.hover))
       .on_click(onToggle)
-      .child(h_flex().flex_1().min_w(0).gap(6).items_center().text_size(11).font_medium().text_color(t.dim)
+      .child(h_flex().flex_1().min_w(0).gap(6).items_center().font_medium().text_color(t.dim)
         .child(svg(iconPath).size(12).flex_none().when(marks.length > 0, el => el.mx(5)))
         .child(div().min_w(0).truncate().child(label))
         .child(div().text_size(11).child(String(count)))
@@ -685,7 +684,7 @@ export default class Agents extends View {
         .on_mouse_down("right", () => this.sp.menu(wt.w))
         .child(h_flex().flex_1().min_w(0).gap(8).items_center()
           .child(tile(t, wt.main ? "git-commit" : "git-branch", on ? t.foreground : t.muted))
-          .child(div().min_w(0).truncate().text_size(12).text_color(t.foreground).child(wt.g.branch)))
+          .child(div().min_w(0).truncate().text_color(t.foreground).child(wt.g.branch)))
         .when(!wt.removal && (wt.g.ahead > 0 || wt.g.behind > 0 || Boolean(wt.pr?.number)), el => el.child(h_flex().flex_none().gap(6).items_center().text_size(11.5)
           .when(wt.g.ahead > 0, row => row.child(div().text_color(t.ansi2).child(`↑${wt.g.ahead}`)))
           .when(wt.g.behind > 0, row => row.child(div().text_color(t.ansi1).child(`↓${wt.g.behind}`)))
@@ -699,7 +698,7 @@ export default class Agents extends View {
       .tooltip(job.top)
       .child(h_flex().flex_1().min_w(0).gap(8).items_center()
         .child(tile(t, "git-branch", t.muted))
-        .child(div().min_w(0).truncate().text_size(12).text_color(t.foreground).child(job.branch || job.name)))
+        .child(div().min_w(0).truncate().text_color(t.foreground).child(job.branch || job.name)))
       .child(tail(job)));
 
     // A folded space shows what needs you and the number of items inside.
@@ -849,7 +848,7 @@ export default class Agents extends View {
     }
     items.push(...bottom);
     if (!items.length && EMPTY[filter]) {
-      items.push(div().px(8).py(4).flex_none().text_size(12).text_color(t.dim).child(EMPTY[filter]));
+      items.push(div().px(8).py(4).flex_none().text_color(t.dim).child(EMPTY[filter]));
     }
 
     // Bring the active space into view when it, or its place in the list, changes; a row already in view stays put.
@@ -863,7 +862,7 @@ export default class Agents extends View {
 
     if (!checking()) this.removals.notices(jobs, drawn, cx);
 
-    const root = v_flex().size_full().min_w(0).min_h(0).overflow_hidden().bg(t.chrome).border_t(1).border_color(t.border).text_size(13);
+    const root = v_flex().size_full().min_w(0).min_h(0).overflow_hidden().bg(t.chrome).border_t(1).border_color(t.border).text_size(12);
     if (!collapsed) root.child(this.header(t)).child(this.chips(t, counts, width));
     return root.child(v_flex().id("ag-list").flex_1().w_full().min_w(0).min_h(0).px(collapsed ? 0 : 8).pb(collapsed ? 0 : 14)
       .overflow_x_hidden().overflow_y_scrollbar().mode("always").track_scroll(this.scroll)
